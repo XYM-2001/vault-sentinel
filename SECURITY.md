@@ -47,12 +47,12 @@
 ## Anti-Exfiltration & Prompt-Injection Defenses
 
 1. **RedactionFirewall**:
-   - Every loaded secret (`current_password`, `pending_password`, `master_passphrase`, `username`) is registered in `RedactionFirewall` along with URL-encoded, form-encoded, base64, and JSON-escaped variants.
+   - Every loaded secret (`current_password`, `pending_password`, `master_passphrase`, `username`) is registered in `RedactionFirewall` along with URL-encoded, form-encoded, base64/urlsafe-base64 (padded and unpadded), HTML-escaped, and JSON-escaped variants.
    - Every tool response, DOM inspection payload, LLM message, audit detail dict, and dashboard HTTP payload passes through `RedactionFirewall.scrub_obj(...)`, replacing matches with `[REDACTED_SECRET]` and logging a `security.redaction_triggered` audit event.
 2. **DOM Snapshot Hardening**:
-   - `BlindBrowserSession.inspect_page()` reads form element metadata (`tag`, `type`, `name`, `id`, `label`, `placeholder`, `autocomplete`, `has_value: bool`) and **never reads `.value`** on input fields.
+   - `BlindBrowserSession.inspect_page()` inspects only visible, non-hidden form element metadata (`tag`, `type`, `name`, `id`, `label`, `placeholder`, `autocomplete`, `has_value: bool`) with unique CSS selectors and **never reads `.value`** on input fields.
 3. **Anti-Phishing Domain Pinning**:
-   - `SecretBroker.resolve_secret_for_browser(...)` parses the active browser URL and refuses to supply any credential if the host does not exactly match or strictly subdomain-match `entry.allowed_domains`, or if a non-loopback page uses insecure `http://`.
+   - `SecretBroker.resolve_secret_for_browser(...)` parses the active browser URL and refuses to supply any credential if the host does not exactly match or strictly subdomain-match `entry.allowed_domains`, or if a non-loopback page uses insecure `http://`. Post-redirect and post-MFA URLs are re-verified.
 4. **Two-Phase Rotation with Rollback**:
    - New credentials start in `pending_password`.
    - `current_password` is archived to `password_history` **only after** rotation (and optional fresh-context re-login verification) succeeds.
@@ -60,7 +60,7 @@
 5. **Human-in-the-Loop (HITL) Policy**:
    - `BlindBrowserSession` detects 2FA/MFA/OTP challenges and CAPTCHA/anti-bot gates and immediately pauses via `hitl_handler` for human action. The agent never attempts to solve or bypass CAPTCHAs or 2FA controls.
 6. **Zero Server-Side LLM Retention**:
-   - `GeminiProvider` defaults to `store=False` on the Gemini Interactions API so interaction transcripts are not persisted server-side.
+   - `GeminiProvider` defaults to `store=False` on the Gemini Interactions API so interaction transcripts are not persisted server-side, while replaying encrypted `thought` signatures across stateless turns.
    - `OpenAICompatibleProvider` supports 100% offline local inference (e.g., Ollama / LM Studio).
-7. **Loopback-Only Dashboard**:
-   - The FastAPI dashboard explicitly rejects non-loopback hosts (`127.0.0.1` / `localhost` only) and enforces a random 32-byte per-session `X-Sentinel-Token` header on all `/api/*` endpoints.
+7. **Loopback-Only Hardened Dashboard**:
+   - The FastAPI dashboard explicitly rejects non-loopback hosts (`127.0.0.1` / `localhost` only), enforces `Sec-Fetch-Site` and loopback `Origin` checks, serves strict `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'` headers, and requires a random 32-byte per-session `X-Sentinel-Token` header on all `/api/*` endpoints.

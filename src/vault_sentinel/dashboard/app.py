@@ -6,21 +6,47 @@ import asyncio
 import pathlib
 import secrets
 from typing import Any, Awaitable, Callable, Literal, Optional
+from urllib.parse import urlparse
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
 from ..agent import BlindRotationAgent
 from ..broker import SecretBroker
+from ..crypto import generate_secure_password
 from ..daemon import SentinelDaemon
+from ..detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
+from ..llm.base import LLMProvider
 from ..llm.deterministic import DeterministicRuleProvider
-from ..models import HitlPrompt, RotationResult
+from ..models import (
+    HitlPrompt,
+    RotationProgressEvent,
+    RotationResult,
+    compute_vault_health_score,
+)
+from ..vault.base import CredentialNotFoundError, VaultError
+from ..vault.importers import ChromeCSVImporter
 
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-STATIC_INDEX = pathlib.Path(__file__).resolve().parent / "static" / "index.html"
+ALLOWED_CLIENT_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
+STATIC_INDEX = STATIC_DIR / "index.html"
+STATIC_CSS = STATIC_DIR / "styles.css"
+STATIC_JS = STATIC_DIR / "app.js"
+
+CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
 
 
 def assert_loopback_host(host: str) -> None:
@@ -33,14 +59,50 @@ def assert_loopback_host(host: str) -> None:
         )
 
 
+def _assert_loopback_client(request: Request) -> None:
+    client_host = request.client.host if request.client else "127.0.0.1"
+    if client_host not in ALLOWED_CLIENT_HOSTS:
+        raise HTTPException(status_code=403, detail="Loopback clients only.")
+
+
 class RotateRequest(BaseModel):
     dry_run: bool = False
     verify_relogin: bool = True
+    verify_hibp: bool = False
 
 
 class HitlDecisionRequest(BaseModel):
     decision: Literal["approve", "abort"]
     otp: Optional[str] = None
+
+
+class AddCredentialRequest(BaseModel):
+    site_name: str = Field(..., min_length=1, max_length=120)
+    login_url: str = Field(..., min_length=1, max_length=500)
+    username: str = Field(default="", max_length=256)
+    password: Optional[str] = None
+    generate_password: bool = False
+    password_length: int = Field(default=24, ge=12, le=128)
+    include_symbols: bool = True
+    change_password_url: Optional[str] = None
+    allowed_domains: Optional[list[str]] = None
+    notes_redacted: str = Field(default="", max_length=500)
+
+
+class UpdateCredentialRequest(BaseModel):
+    site_name: Optional[str] = None
+    login_url: Optional[str] = None
+    change_password_url: Optional[str] = None
+    allowed_domains: Optional[list[str]] = None
+    notes_redacted: Optional[str] = None
+
+
+class CsvImportRequest(BaseModel):
+    csv_text: str = Field(..., min_length=1)
+
+
+class ParseAlertRequest(BaseModel):
+    eml_text: str = Field(..., min_length=1)
 
 
 class HitlCoordinator:
@@ -86,13 +148,46 @@ def create_dashboard_app(
     auth_token: Optional[str] = None,
     rotation_runner: Optional[Callable[[str, bool, bool], Awaitable[RotationResult]]] = None,
     hitl_coordinator: Optional[HitlCoordinator] = None,
+    llm_factory: Optional[Callable[[], LLMProvider]] = None,
+    provider_name: str = "deterministic",
+    headless: bool = True,
 ) -> FastAPI:
     token = auth_token or secrets.token_urlsafe(32)
     coordinator = hitl_coordinator or HitlCoordinator()
+    active_rotations: dict[str, dict[str, Any]] = {}
 
     app = FastAPI(title="Vault Sentinel Local Dashboard", docs_url=None, redoc_url=None)
     app.state.auth_token = token
     app.state.hitl_coordinator = coordinator
+    app.state.active_rotations = active_rotations
+    app.state.provider_name = provider_name
+
+    @app.middleware("http")
+    async def security_guard_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Cross-site requests are blocked."},
+            )
+
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            parsed_origin = urlparse(origin)
+            origin_host = (parsed_origin.hostname or "").lower().strip(".")
+            if origin.lower() == "null" or origin_host not in LOOPBACK_HOSTS:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Non-loopback Origin header rejected."},
+                )
+
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = CSP_POLICY
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def require_token(x_sentinel_token: Optional[str] = Header(default=None)) -> None:
         if not x_sentinel_token or not secrets.compare_digest(x_sentinel_token, token):
@@ -100,9 +195,7 @@ def create_dashboard_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> HTMLResponse:
-        client_host = request.client.host if request.client else "127.0.0.1"
-        if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
-            raise HTTPException(status_code=403, detail="Loopback clients only.")
+        _assert_loopback_client(request)
         html_content = STATIC_INDEX.read_text(encoding="utf-8")
         rendered = html_content.replace("__SENTINEL_TOKEN__", token)
         return HTMLResponse(
@@ -110,10 +203,29 @@ def create_dashboard_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/static/styles.css")
+    async def static_styles(request: Request) -> Response:
+        _assert_loopback_client(request)
+        return Response(
+            content=STATIC_CSS.read_text(encoding="utf-8"),
+            media_type="text/css; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/static/app.js")
+    async def static_js(request: Request) -> Response:
+        _assert_loopback_client(request)
+        return Response(
+            content=STATIC_JS.read_text(encoding="utf-8"),
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/api/status", dependencies=[Depends(require_token)])
     async def api_status() -> dict[str, Any]:
         views = broker.list_credentials()
         chain_valid, chain_errors = broker.audit_log.verify_chain()
+        healthy_count = sum(1 for v in views if not v.compromised and not v.hygiene_issues)
         payload = {
             "total_credentials": len(views),
             "compromised_count": sum(1 for v in views if v.compromised),
@@ -123,14 +235,27 @@ def create_dashboard_app(
                 for v in views
                 if any(
                     iss in v.hygiene_issues
-                    for iss in ("short_password", "low_complexity", "low_entropy", "stale_password")
+                    for iss in (
+                        "short_password",
+                        "low_complexity",
+                        "low_entropy",
+                        "predictable_pattern",
+                        "stale_password",
+                    )
                 )
             ),
+            "healthy_count": healthy_count,
+            "health_score": compute_vault_health_score(views),
             "pending_rotations": sum(1 for v in views if v.has_pending_rotation),
             "redaction_interceptions": broker.firewall.total_interceptions,
             "audit_chain_valid": chain_valid,
             "audit_errors_count": len(chain_errors),
             "pending_hitl_count": len(coordinator.list_pending()),
+            "provider_name": provider_name,
+            "hibp_enabled": daemon.hibp_enabled,
+            "last_scanned_at": daemon.last_report.scanned_at if daemon.last_report else None,
+            "active_rotations": list(active_rotations.values()),
+            "warnings": list(daemon.last_report.warnings) if daemon.last_report else [],
         }
         return broker.sanitize_for_llm(payload, context="dashboard.status")
 
@@ -142,34 +267,208 @@ def create_dashboard_app(
             context="dashboard.credentials",
         )
 
+    @app.post("/api/credentials", dependencies=[Depends(require_token)])
+    async def api_add_credential(body: AddCredentialRequest) -> dict[str, Any]:
+        parsed = urlparse(body.login_url.strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise HTTPException(status_code=400, detail="login_url must be a valid http:// or https:// URL.")
+        if body.change_password_url:
+            cp_parsed = urlparse(body.change_password_url.strip())
+            if cp_parsed.scheme.lower() not in ("http", "https") or not cp_parsed.hostname:
+                raise HTTPException(status_code=400, detail="change_password_url must be a valid http:// or https:// URL.")
+
+        if body.generate_password:
+            pw = generate_secure_password(
+                length=body.password_length,
+                include_symbols=body.include_symbols,
+            )
+        else:
+            pw = body.password or ""
+            if not pw:
+                raise HTTPException(status_code=400, detail="Password is required unless generate_password is true.")
+
+        broker.firewall.register(pw)
+        broker.firewall.register(body.username)
+        safe_notes = broker.sanitize_for_llm(body.notes_redacted, context="dashboard.add_notes")
+        view = broker.vault.add_entry(
+            site_name=body.site_name.strip(),
+            login_url=body.login_url.strip(),
+            change_password_url=body.change_password_url.strip() if body.change_password_url else None,
+            username=body.username.strip(),
+            password=pw,
+            allowed_domains=body.allowed_domains,
+            notes_redacted=str(safe_notes),
+        )
+        broker.audit_log.log_event(
+            "vault.entry_added",
+            handle=view.handle,
+            details={"site_name": view.site_name, "domains": view.allowed_domains, "generated": body.generate_password},
+        )
+        return broker.sanitize_for_llm(view.model_dump(), context="dashboard.add_credential")
+
+    @app.patch("/api/credentials/{handle}", dependencies=[Depends(require_token)])
+    async def api_update_credential(handle: str, body: UpdateCredentialRequest) -> dict[str, Any]:
+        if body.login_url is not None:
+            parsed = urlparse(body.login_url.strip())
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                raise HTTPException(status_code=400, detail="login_url must be a valid http:// or https:// URL.")
+        if "change_password_url" in body.model_fields_set and body.change_password_url:
+            cp_parsed = urlparse(body.change_password_url.strip())
+            if cp_parsed.scheme.lower() not in ("http", "https") or not cp_parsed.hostname:
+                raise HTTPException(status_code=400, detail="change_password_url must be a valid http:// or https:// URL.")
+
+        kwargs: dict[str, Any] = {}
+        if body.site_name is not None:
+            kwargs["site_name"] = body.site_name
+        if body.login_url is not None:
+            kwargs["login_url"] = body.login_url
+        if "change_password_url" in body.model_fields_set:
+            kwargs["change_password_url"] = body.change_password_url
+        if body.allowed_domains is not None:
+            kwargs["allowed_domains"] = body.allowed_domains
+        if body.notes_redacted is not None:
+            kwargs["notes_redacted"] = str(
+                broker.sanitize_for_llm(body.notes_redacted, context="dashboard.edit_notes")
+            )
+
+        try:
+            updated = broker.vault.update_entry(handle, **kwargs)
+        except CredentialNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Credential handle not found: {handle}") from exc
+        except (VaultError, NotImplementedError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        broker.audit_log.log_event(
+            "vault.entry_updated",
+            handle=handle,
+            details={"fields": sorted(kwargs.keys())},
+        )
+        return broker.sanitize_for_llm(updated.model_dump(), context="dashboard.update_credential")
+
+    @app.delete("/api/credentials/{handle}", dependencies=[Depends(require_token)])
+    async def api_delete_credential(handle: str) -> dict[str, Any]:
+        if handle in active_rotations:
+            raise HTTPException(status_code=409, detail=f"Cannot delete {handle} while rotation is in progress.")
+        try:
+            removed = broker.vault.delete_entry(handle)
+        except CredentialNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Credential handle not found: {handle}") from exc
+        except (VaultError, NotImplementedError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        broker.audit_log.log_event(
+            "vault.entry_deleted",
+            handle=handle,
+            details={"site_name": removed.site_name},
+        )
+        return broker.sanitize_for_llm(
+            {"deleted": True, "entry": removed.model_dump()},
+            context="dashboard.delete_credential",
+        )
+
+    @app.post("/api/import/csv", dependencies=[Depends(require_token)])
+    async def api_import_csv(body: CsvImportRequest) -> dict[str, Any]:
+        try:
+            summary = await asyncio.to_thread(
+                ChromeCSVImporter.import_csv_text,
+                body.csv_text,
+                broker.vault,
+            )
+        except ValueError as exc:
+            safe_err = broker.sanitize_for_llm(str(exc), context="dashboard.import_csv_error")
+            raise HTTPException(status_code=400, detail=str(safe_err)) from exc
+        broker.sync_firewall()
+        broker.audit_log.log_event(
+            "vault.csv_imported",
+            details={
+                "imported": summary.imported_count,
+                "duplicates": summary.skipped_duplicates,
+                "invalid": summary.skipped_invalid,
+                "shredded": False,
+                "source": "dashboard",
+            },
+        )
+        return broker.sanitize_for_llm(summary.model_dump(), context="dashboard.import_csv")
+
+    @app.post("/api/alerts/parse", dependencies=[Depends(require_token)])
+    async def api_parse_alert(body: ParseAlertRequest) -> dict[str, Any]:
+        finding = GoogleAlertEmailParser.parse_eml_bytes(body.eml_text.encode("utf-8"))
+        if finding is None:
+            return {"detected": False, "alert": None, "matched_findings": []}
+        matched = match_alerts_to_vault([finding], broker.vault)
+        broker.audit_log.log_event(
+            "alerts.eml_parsed",
+            details={
+                "alert_id_hash": finding.alert_id_hash,
+                "alert_type": finding.alert_type,
+                "matched_handles": [m.handle for m in matched],
+                "source": "dashboard",
+            },
+        )
+        return broker.sanitize_for_llm(
+            {
+                "detected": True,
+                "alert": finding.model_dump(),
+                "matched_findings": [m.model_dump() for m in matched],
+            },
+            context="dashboard.parse_alert",
+        )
+
     @app.post("/api/scan", dependencies=[Depends(require_token)])
     async def api_scan() -> dict[str, Any]:
         report = await asyncio.to_thread(daemon.run_once)
         return broker.sanitize_for_llm(report.model_dump(), context="dashboard.scan")
 
+    @app.get("/api/rotations/active", dependencies=[Depends(require_token)])
+    async def api_active_rotations() -> list[dict[str, Any]]:
+        return broker.sanitize_for_llm(
+            list(active_rotations.values()),
+            context="dashboard.active_rotations",
+        )
+
     @app.post("/api/rotate/{handle}", dependencies=[Depends(require_token)])
     async def api_rotate(handle: str, body: Optional[RotateRequest] = None) -> dict[str, Any]:
         req = body or RotateRequest()
         try:
-            broker.get_credential_view(handle)
+            view = broker.get_credential_view(handle)
         except Exception as exc:
             raise HTTPException(status_code=404, detail=f"Credential handle not found: {handle}") from exc
 
-        if rotation_runner is not None:
-            result = await rotation_runner(handle, req.dry_run, req.verify_relogin)
-        else:
-            agent = BlindRotationAgent(
-                broker,
-                DeterministicRuleProvider(),
-                headless=True,
-                hitl_handler=coordinator.handle_prompt,
-            )
-            result = await agent.rotate_credential(
-                handle,
-                dry_run=req.dry_run,
-                verify_relogin=req.verify_relogin,
-            )
-        return broker.sanitize_for_llm(result.model_dump(), context="dashboard.rotate")
+        if handle in active_rotations:
+            raise HTTPException(status_code=409, detail=f"Rotation already in progress for {handle}.")
+
+        active_rotations[handle] = RotationProgressEvent(
+            handle=handle,
+            stage="starting",
+            step=0,
+            max_steps=15,
+            message=f"Starting {'dry-run' if req.dry_run else 'blind rotation'} for {view.site_name}...",
+        ).model_dump()
+
+        def on_progress(ev: RotationProgressEvent) -> None:
+            active_rotations[handle] = ev.model_dump()
+
+        try:
+            if rotation_runner is not None:
+                result = await rotation_runner(handle, req.dry_run, req.verify_relogin)
+            else:
+                llm = llm_factory() if llm_factory is not None else DeterministicRuleProvider()
+                agent = BlindRotationAgent(
+                    broker,
+                    llm,
+                    headless=headless,
+                    hitl_handler=coordinator.handle_prompt,
+                )
+                result = await agent.rotate_credential(
+                    handle,
+                    dry_run=req.dry_run,
+                    verify_relogin=req.verify_relogin,
+                    verify_hibp=req.verify_hibp,
+                    on_progress=on_progress,
+                )
+            return broker.sanitize_for_llm(result.model_dump(), context="dashboard.rotate")
+        finally:
+            active_rotations.pop(handle, None)
 
     @app.get("/api/hitl", dependencies=[Depends(require_token)])
     async def api_hitl() -> list[dict[str, Any]]:

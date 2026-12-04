@@ -1,0 +1,752 @@
+(() => {
+  'use strict';
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryToken = urlParams.get('token');
+  const metaEl = document.querySelector('meta[name="sentinel-token"]');
+  const metaToken = metaEl ? metaEl.getAttribute('content') : '';
+  const TOKEN = queryToken || (metaToken && metaToken !== '__SENTINEL_TOKEN__' ? metaToken : '');
+
+  if (queryToken && window.history && window.history.replaceState) {
+    urlParams.delete('token');
+    const cleanQuery = urlParams.toString();
+    const cleanUrl = window.location.pathname + (cleanQuery ? '?' + cleanQuery : '') + window.location.hash;
+    window.history.replaceState({}, document.title, cleanUrl);
+  }
+
+  const state = {
+    status: null,
+    credentials: [],
+    auditEntries: [],
+    hitlItems: [],
+    activeRotations: [],
+    credFilter: 'all',
+    credSearch: '',
+    credSort: 'risk',
+    auditCat: 'all',
+    auditSearch: '',
+    busyHandles: new Set(),
+    pendingDeleteHandle: null,
+    fastPollTimer: null,
+  };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    }[ch]));
+  }
+
+  function setToast(message, isError = false) {
+    const toast = el('toast');
+    if (!toast) return;
+    toast.textContent = message;
+    toast.classList.toggle('toast-error', Boolean(isError));
+  }
+
+  async function api(path, options = {}) {
+    const headers = Object.assign({ 'X-Sentinel-Token': TOKEN }, options.headers || {});
+    if (options.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const res = await fetch(path, Object.assign({}, options, { headers }));
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errJson = await res.json();
+        detail = errJson.detail || JSON.stringify(errJson);
+      } catch (_) {
+        detail = await res.text();
+      }
+      throw new Error(`HTTP ${res.status}: ${detail}`);
+    }
+    return res.json();
+  }
+
+  function applyTheme(theme) {
+    const chosen = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', chosen);
+    const btn = el('theme-toggle-btn');
+    if (btn) {
+      btn.textContent = chosen === 'light' ? 'Dark Mode' : 'Light Mode';
+    }
+    try {
+      window.localStorage.setItem('vault_sentinel_theme', chosen);
+    } catch (_) {
+      // Ignore storage errors in restricted contexts
+    }
+  }
+
+  function initTheme() {
+    let saved = 'dark';
+    try {
+      saved = window.localStorage.getItem('vault_sentinel_theme') || 'dark';
+    } catch (_) {
+      saved = 'dark';
+    }
+    applyTheme(saved);
+  }
+
+  function formatTimestamp(isoStr) {
+    if (!isoStr) return '—';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return isoStr;
+    return d.toLocaleString();
+  }
+
+  function credentialRiskRank(c) {
+    if (c.compromised) return 0;
+    const issues = c.hygiene_issues || [];
+    if (issues.includes('reused_password')) return 1;
+    if (issues.length > 0) return 2;
+    return 3;
+  }
+
+  function isWeakCred(c) {
+    const issues = c.hygiene_issues || [];
+    return issues.some((iss) =>
+      ['short_password', 'low_complexity', 'low_entropy', 'predictable_pattern', 'stale_password'].includes(iss)
+    );
+  }
+
+  function renderStatus() {
+    const st = state.status;
+    if (!st) return;
+
+    const score = typeof st.health_score === 'number' ? st.health_score : 100;
+    const arc = el('health-ring-arc');
+    const circumference = 238.76;
+    if (arc) {
+      arc.style.strokeDashoffset = String(circumference * (1 - score / 100));
+      arc.classList.remove('warn', 'danger');
+      if (score < 60) arc.classList.add('danger');
+      else if (score < 85) arc.classList.add('warn');
+    }
+
+    el('health-score-val').textContent = String(score);
+    el('health-summary').textContent =
+      st.total_credentials === 0
+        ? 'No credentials stored'
+        : `${st.healthy_count ?? 0} of ${st.total_credentials} healthy`;
+    el('last-scan-meta').textContent = st.last_scanned_at
+      ? `Last scan: ${formatTimestamp(st.last_scanned_at)}`
+      : 'Last scan: not run in this session';
+
+    el('kpi-total-sub').textContent = `of ${st.total_credentials} credentials`;
+    el('kpi-compromised').textContent = String(st.compromised_count);
+    el('kpi-reused').textContent = String(st.reused_count);
+    el('kpi-weak').textContent = String(st.weak_count);
+    el('kpi-redactions').textContent = String(st.redaction_interceptions);
+
+    const providerBadge = el('provider-badge');
+    if (providerBadge) {
+      const hibpLabel = st.hibp_enabled ? 'HIBP On' : 'HIBP Off';
+      providerBadge.textContent = `Planner: ${st.provider_name || 'deterministic'} · ${hibpLabel}`;
+    }
+
+    const badge = el('chain-badge');
+    if (badge) {
+      badge.textContent = st.audit_chain_valid ? 'Audit Chain: Verified' : 'Audit Chain: TAMPERED';
+      badge.className = 'badge ' + (st.audit_chain_valid ? 'ok' : 'danger');
+    }
+
+    const warningsBanner = el('warnings-banner');
+    const warningsList = el('warnings-list');
+    const warnings = st.warnings || [];
+    if (warnings.length > 0) {
+      warningsBanner.classList.remove('hidden');
+      warningsList.innerHTML = warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('');
+    } else {
+      warningsBanner.classList.add('hidden');
+      warningsList.innerHTML = '';
+    }
+  }
+
+  function renderActiveRotations() {
+    const bar = el('active-rotations-bar');
+    const list = el('active-rotations-list');
+    const items = state.activeRotations || [];
+    if (!items.length) {
+      bar.classList.add('hidden');
+      list.innerHTML = '';
+      return;
+    }
+    bar.classList.remove('hidden');
+    list.innerHTML = items.map((ev) => `
+      <div class="activity-row">
+        <div>
+          <code>${escapeHtml(ev.handle)}</code>
+          <span class="badge neutral">${escapeHtml(ev.stage)}</span>
+          <span>${escapeHtml(ev.message)}</span>
+        </div>
+        <span class="sub tabular">${ev.max_steps ? `Step ${escapeHtml(ev.step)}/${escapeHtml(ev.max_steps)}` : ''}</span>
+      </div>
+    `).join('');
+  }
+
+  function renderHitl() {
+    const items = state.hitlItems || [];
+    const banner = el('hitl-banner');
+    const container = el('hitl-items');
+    if (!items.length) {
+      banner.classList.add('hidden');
+      container.innerHTML = '';
+      return;
+    }
+    banner.classList.remove('hidden');
+    container.innerHTML = items.map((p) => `
+      <div class="hitl-row" data-hitl-id="${escapeHtml(p.request_id)}">
+        <div>
+          <code>${escapeHtml(p.handle)}</code>
+          <span class="badge warn">${escapeHtml(p.reason)}</span>
+          <span>${escapeHtml(p.message)}</span>
+          <div class="sub mono">${escapeHtml(p.current_url || '')}</div>
+        </div>
+        <div class="hitl-controls">
+          <input type="password" id="otp-${escapeHtml(p.request_id)}" placeholder="Optional 2FA / OTP code" autocomplete="one-time-code" />
+          <button type="button" class="btn btn-ghost btn-sm" data-hitl-toggle="${escapeHtml(p.request_id)}">Show</button>
+          <button type="button" class="btn btn-primary btn-sm" data-hitl-action="approve" data-request-id="${escapeHtml(p.request_id)}">Approve / Resume</button>
+          <button type="button" class="btn btn-danger btn-sm" data-hitl-action="abort" data-request-id="${escapeHtml(p.request_id)}">Abort</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function updateFilterCounts() {
+    const creds = state.credentials;
+    el('count-all').textContent = String(creds.length);
+    el('count-compromised').textContent = String(creds.filter((c) => c.compromised).length);
+    el('count-reused').textContent = String(creds.filter((c) => (c.hygiene_issues || []).includes('reused_password')).length);
+    el('count-weak').textContent = String(creds.filter(isWeakCred).length);
+    el('count-healthy').textContent = String(creds.filter((c) => !c.compromised && !(c.hygiene_issues || []).length).length);
+  }
+
+  function renderCredentials() {
+    updateFilterCounts();
+    const creds = state.credentials;
+    const emptyState = el('cred-empty-state');
+    const tableWrap = el('cred-table-wrap');
+    const tbody = el('cred-rows');
+
+    if (creds.length === 0) {
+      emptyState.classList.remove('hidden');
+      tableWrap.classList.add('hidden');
+      tbody.innerHTML = '';
+      return;
+    }
+
+    emptyState.classList.add('hidden');
+    tableWrap.classList.remove('hidden');
+
+    const q = state.credSearch.trim().toLowerCase();
+    let filtered = creds.filter((c) => {
+      if (state.credFilter === 'compromised' && !c.compromised) return false;
+      if (state.credFilter === 'reused' && !(c.hygiene_issues || []).includes('reused_password')) return false;
+      if (state.credFilter === 'weak' && !isWeakCred(c)) return false;
+      if (state.credFilter === 'healthy' && (c.compromised || (c.hygiene_issues || []).length > 0)) return false;
+      if (!q) return true;
+      const haystack = [
+        c.handle,
+        c.site_name,
+        c.login_url,
+        c.username_masked,
+        ...(c.allowed_domains || []),
+        ...(c.hygiene_issues || []),
+      ].join(' ').toLowerCase();
+      return haystack.includes(q);
+    });
+
+    filtered = filtered.slice().sort((a, b) => {
+      if (state.credSort === 'site') {
+        return String(a.site_name).localeCompare(String(b.site_name));
+      }
+      if (state.credSort === 'rotated') {
+        return String(b.last_rotated_at || '').localeCompare(String(a.last_rotated_at || ''));
+      }
+      const rankDiff = credentialRiskRank(a) - credentialRiskRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      return String(a.site_name).localeCompare(String(b.site_name));
+    });
+
+    if (!filtered.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="sub">No credentials match your active filter or search query.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = filtered.map((c) => {
+      const badges = [];
+      if (c.compromised) {
+        const label = c.breach_count ? `Compromised (${c.breach_count})` : 'Compromised (alert)';
+        badges.push(`<span class="badge danger">${escapeHtml(label)}</span>`);
+      }
+      for (const iss of c.hygiene_issues || []) {
+        badges.push(`<span class="badge warn">${escapeHtml(iss)}</span>`);
+      }
+      if (c.has_pending_rotation) {
+        badges.push('<span class="badge neutral">Rotation Pending</span>');
+      }
+      if (!badges.length) {
+        badges.push('<span class="badge ok">Healthy</span>');
+      }
+
+      const isBusy = state.busyHandles.has(c.handle) || state.activeRotations.some((r) => r.handle === c.handle);
+      const disabledAttr = isBusy ? 'disabled' : '';
+
+      return `<tr data-handle="${escapeHtml(c.handle)}">
+        <td><code>${escapeHtml(c.handle)}</code></td>
+        <td>
+          <div class="site-cell">
+            <span class="site-name">${escapeHtml(c.site_name)}</span>
+            <span class="site-url">${escapeHtml(c.login_url)}</span>
+          </div>
+        </td>
+        <td><code>${escapeHtml(c.username_masked)}</code></td>
+        <td><span class="mono">${escapeHtml((c.allowed_domains || []).join(', '))}</span></td>
+        <td>${badges.join('')}</td>
+        <td class="col-actions">
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-cred-action="dry-run" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Dry-Run</button>
+            <button type="button" class="btn btn-primary btn-sm" data-cred-action="rotate" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>${isBusy ? 'Rotating…' : 'Rotate'}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cred-action="edit" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Edit</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cred-action="delete" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Delete</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('');
+  }
+
+  function renderAudit() {
+    const tbody = el('audit-rows');
+    const q = state.auditSearch.trim().toLowerCase();
+    const cat = state.auditCat;
+
+    const rows = (state.auditEntries || []).slice().reverse().filter((e) => {
+      const evType = String(e.event_type || '');
+      if (cat !== 'all') {
+        if (cat === 'security' && !evType.startsWith('security.') && !evType.startsWith('agent.hitl')) return false;
+        if (cat === 'rotation' && !evType.startsWith('rotation.') && !evType.startsWith('browser.')) return false;
+        if (cat === 'daemon' && !evType.startsWith('daemon.') && !evType.startsWith('alerts.')) return false;
+        if (cat === 'vault' && !evType.startsWith('vault.')) return false;
+      }
+      if (!q) return true;
+      const blob = `${evType} ${e.handle || ''} ${JSON.stringify(e.details || {})}`.toLowerCase();
+      return blob.includes(q);
+    });
+
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="sub">No audit log events match this filter.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = rows.map((e) => {
+      const detailsJson = JSON.stringify(e.details || {});
+      const isLong = detailsJson.length > 72;
+      const detailsHtml = isLong
+        ? `<details><summary class="details-summary">View details (${detailsJson.length} B)</summary><code>${escapeHtml(detailsJson)}</code></details>`
+        : `<code>${escapeHtml(detailsJson)}</code>`;
+      return `<tr>
+        <td class="tabular">${escapeHtml(e.seq)}</td>
+        <td class="sub tabular">${escapeHtml(formatTimestamp(e.timestamp))}</td>
+        <td><code>${escapeHtml(e.event_type)}</code></td>
+        <td>${e.handle ? `<code>${escapeHtml(e.handle)}</code>` : '—'}</td>
+        <td>${detailsHtml}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  function updateFastPolling() {
+    const shouldPollFast =
+      state.busyHandles.size > 0 ||
+      state.activeRotations.length > 0 ||
+      state.hitlItems.length > 0;
+
+    if (shouldPollFast && !state.fastPollTimer) {
+      state.fastPollTimer = window.setInterval(async () => {
+        try {
+          const [hitl, active] = await Promise.all([
+            api('/api/hitl'),
+            api('/api/rotations/active'),
+          ]);
+          state.hitlItems = hitl;
+          state.activeRotations = active;
+          renderHitl();
+          renderActiveRotations();
+        } catch (_) {
+          // Non-fatal background poll error
+        }
+      }, 750);
+    } else if (!shouldPollFast && state.fastPollTimer) {
+      window.clearInterval(state.fastPollTimer);
+      state.fastPollTimer = null;
+    }
+  }
+
+  async function refreshAll() {
+    const [status, credentials, hitl, audit] = await Promise.all([
+      api('/api/status'),
+      api('/api/credentials'),
+      api('/api/hitl'),
+      api('/api/audit?limit=100'),
+    ]);
+    state.status = status;
+    state.credentials = credentials;
+    state.hitlItems = hitl;
+    state.activeRotations = status.active_rotations || [];
+    state.auditEntries = audit.entries || [];
+
+    renderStatus();
+    renderActiveRotations();
+    renderHitl();
+    renderCredentials();
+    renderAudit();
+    updateFastPolling();
+  }
+
+  async function triggerScan() {
+    const btn = el('scan-btn');
+    if (btn) btn.disabled = true;
+    setToast('Running zero-knowledge HIBP & hygiene scan…');
+    try {
+      const rep = await api('/api/scan', { method: 'POST' });
+      const warnCount = (rep.warnings || []).length;
+      const warnSuffix = warnCount ? ` (${warnCount} warning)` : '';
+      setToast(`Scan finished: ${rep.findings.length} finding(s) across ${rep.total_credentials} credential(s)${warnSuffix}.`);
+      await refreshAll();
+    } catch (err) {
+      setToast('Scan failed: ' + err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function rotateCred(handle, dryRun) {
+    state.busyHandles.add(handle);
+    renderCredentials();
+    updateFastPolling();
+    setToast(`${dryRun ? 'Dry-run' : 'Blind rotation'} started for ${handle}…`);
+    const verifyRelogin = Boolean(el('verify-relogin-toggle') && el('verify-relogin-toggle').checked);
+    try {
+      const res = await api(`/api/rotate/${encodeURIComponent(handle)}`, {
+        method: 'POST',
+        body: JSON.stringify({ dry_run: dryRun, verify_relogin: verifyRelogin }),
+      });
+      setToast(`${handle}: ${res.status} — ${res.message}`, res.status === 'failed');
+    } catch (err) {
+      setToast('Rotation error: ' + err.message, true);
+    } finally {
+      state.busyHandles.delete(handle);
+      await refreshAll().catch(() => {});
+    }
+  }
+
+  async function respondHitl(requestId, decision) {
+    const otpInput = el(`otp-${requestId}`);
+    const otp = otpInput ? otpInput.value : '';
+    try {
+      await api(`/api/hitl/${encodeURIComponent(requestId)}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, otp: otp || null }),
+      });
+      setToast(`HITL ${requestId} -> ${decision}`);
+      await refreshAll();
+    } catch (err) {
+      setToast('HITL response error: ' + err.message, true);
+    }
+  }
+
+  function openAddModal() {
+    el('cred-modal-title').textContent = 'Add Credential';
+    el('cred-edit-handle').value = '';
+    el('cred-secret-fields').classList.remove('hidden');
+    el('cred-site-name').value = '';
+    el('cred-login-url').value = '';
+    el('cred-change-url').value = '';
+    el('cred-username').value = '';
+    el('cred-gen-pw').checked = true;
+    el('cred-manual-pw-wrap').classList.add('hidden');
+    el('cred-password').value = '';
+    el('cred-domains').value = '';
+    el('cred-notes').value = '';
+    el('cred-modal').showModal();
+  }
+
+  function openEditModal(handle) {
+    const cred = state.credentials.find((c) => c.handle === handle);
+    if (!cred) return;
+    el('cred-modal-title').textContent = `Edit ${cred.site_name} (${handle})`;
+    el('cred-edit-handle').value = handle;
+    el('cred-secret-fields').classList.add('hidden');
+    el('cred-site-name').value = cred.site_name || '';
+    el('cred-login-url').value = cred.login_url || '';
+    el('cred-change-url').value = cred.change_password_url || '';
+    el('cred-domains').value = (cred.allowed_domains || []).join(', ');
+    el('cred-notes').value = '';
+    el('cred-modal').showModal();
+  }
+
+  async function submitCredForm(ev) {
+    ev.preventDefault();
+    const editHandle = el('cred-edit-handle').value.trim();
+    const siteName = el('cred-site-name').value.trim();
+    const loginUrl = el('cred-login-url').value.trim();
+    const changeUrl = el('cred-change-url').value.trim();
+    const domainsRaw = el('cred-domains').value.trim();
+    const notes = el('cred-notes').value.trim();
+    const allowedDomains = domainsRaw
+      ? domainsRaw.split(',').map((s) => s.trim()).filter(Boolean)
+      : null;
+
+    try {
+      if (editHandle) {
+        const body = {
+          site_name: siteName,
+          login_url: loginUrl,
+          change_password_url: changeUrl || null,
+        };
+        if (allowedDomains !== null) body.allowed_domains = allowedDomains;
+        if (notes) body.notes_redacted = notes;
+        await api(`/api/credentials/${encodeURIComponent(editHandle)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(body),
+        });
+        setToast(`Updated ${editHandle}.`);
+      } else {
+        const genPw = el('cred-gen-pw').checked;
+        const username = el('cred-username').value.trim();
+        const password = el('cred-password').value;
+        const body = {
+          site_name: siteName,
+          login_url: loginUrl,
+          change_password_url: changeUrl || null,
+          username,
+          generate_password: genPw,
+          password: genPw ? null : password,
+          allowed_domains: allowedDomains,
+          notes_redacted: notes,
+        };
+        const created = await api('/api/credentials', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        setToast(`Added ${created.handle} (${created.site_name}).`);
+      }
+      el('cred-modal').close();
+      await refreshAll();
+    } catch (err) {
+      setToast('Failed to save credential: ' + err.message, true);
+    }
+  }
+
+  function openDeleteModal(handle) {
+    const cred = state.credentials.find((c) => c.handle === handle);
+    state.pendingDeleteHandle = handle;
+    el('delete-modal-desc').textContent = cred
+      ? `Delete ${cred.site_name} (${handle}) from the encrypted vault?`
+      : `Delete ${handle} from the encrypted vault?`;
+    el('delete-modal').showModal();
+  }
+
+  async function confirmDelete() {
+    const handle = state.pendingDeleteHandle;
+    if (!handle) return;
+    try {
+      await api(`/api/credentials/${encodeURIComponent(handle)}`, { method: 'DELETE' });
+      el('delete-modal').close();
+      state.pendingDeleteHandle = null;
+      setToast(`Deleted ${handle}.`);
+      await refreshAll();
+    } catch (err) {
+      setToast('Delete failed: ' + err.message, true);
+    }
+  }
+
+  function switchImportTab(mode) {
+    const isCsv = mode === 'csv';
+    el('tab-csv-btn').classList.toggle('active', isCsv);
+    el('tab-eml-btn').classList.toggle('active', !isCsv);
+    el('import-csv-pane').classList.toggle('hidden', !isCsv);
+    el('import-eml-pane').classList.toggle('hidden', isCsv);
+  }
+
+  async function submitCsvImport() {
+    const csvText = el('csv-text-input').value;
+    if (!csvText.trim()) {
+      el('csv-import-result').textContent = 'Select a CSV file or paste CSV content first.';
+      return;
+    }
+    try {
+      const summary = await api('/api/import/csv', {
+        method: 'POST',
+        body: JSON.stringify({ csv_text: csvText }),
+      });
+      el('csv-text-input').value = '';
+      el('csv-file-input').value = '';
+      el('csv-import-result').textContent =
+        `Imported ${summary.imported_count} credential(s) (duplicates=${summary.skipped_duplicates}, invalid=${summary.skipped_invalid}).`;
+      setToast(`CSV imported: ${summary.imported_count} new credential(s).`);
+      await refreshAll();
+    } catch (err) {
+      el('csv-import-result').textContent = 'Import error: ' + err.message;
+    }
+  }
+
+  async function submitEmlParse() {
+    const emlText = el('eml-text-input').value;
+    if (!emlText.trim()) {
+      el('eml-parse-result').textContent = 'Select a .eml file or paste raw email text first.';
+      return;
+    }
+    try {
+      const res = await api('/api/alerts/parse', {
+        method: 'POST',
+        body: JSON.stringify({ eml_text: emlText }),
+      });
+      if (!res.detected) {
+        el('eml-parse-result').textContent = 'No security or breach alert detected in email.';
+        return;
+      }
+      const matchedCount = (res.matched_findings || []).length;
+      el('eml-parse-result').textContent =
+        `Detected ${res.alert.alert_type} across domains [${(res.alert.affected_domains || []).join(', ')}]; matched ${matchedCount} vault handle(s).`;
+      setToast(`Alert parsed: ${matchedCount} vault credential(s) flagged.`);
+      await refreshAll();
+    } catch (err) {
+      el('eml-parse-result').textContent = 'Alert parse error: ' + err.message;
+    }
+  }
+
+  function wireEvents() {
+    initTheme();
+
+    el('theme-toggle-btn').addEventListener('click', () => {
+      const current = document.documentElement.getAttribute('data-theme');
+      applyTheme(current === 'light' ? 'dark' : 'light');
+    });
+
+    el('scan-btn').addEventListener('click', triggerScan);
+    el('refresh-btn').addEventListener('click', () => {
+      refreshAll().catch((err) => setToast('Refresh error: ' + err.message, true));
+    });
+    el('add-cred-btn').addEventListener('click', openAddModal);
+    el('empty-add-btn').addEventListener('click', openAddModal);
+    el('import-btn').addEventListener('click', () => {
+      switchImportTab('csv');
+      el('csv-import-result').textContent = '';
+      el('eml-parse-result').textContent = '';
+      el('import-modal').showModal();
+    });
+    el('empty-import-btn').addEventListener('click', () => {
+      switchImportTab('csv');
+      el('import-modal').showModal();
+    });
+
+    el('cred-gen-pw').addEventListener('change', (ev) => {
+      el('cred-manual-pw-wrap').classList.toggle('hidden', ev.target.checked);
+    });
+    el('cred-form').addEventListener('submit', submitCredForm);
+    el('cred-modal-close').addEventListener('click', () => el('cred-modal').close());
+    el('cred-modal-cancel').addEventListener('click', () => el('cred-modal').close());
+
+    el('import-modal-close').addEventListener('click', () => el('import-modal').close());
+    el('tab-csv-btn').addEventListener('click', () => switchImportTab('csv'));
+    el('tab-eml-btn').addEventListener('click', () => switchImportTab('eml'));
+    el('csv-file-input').addEventListener('change', async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (file) el('csv-text-input').value = await file.text();
+    });
+    el('eml-file-input').addEventListener('change', async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (file) el('eml-text-input').value = await file.text();
+    });
+    el('csv-import-submit').addEventListener('click', submitCsvImport);
+    el('eml-parse-submit').addEventListener('click', submitEmlParse);
+
+    el('delete-modal-close').addEventListener('click', () => el('delete-modal').close());
+    el('delete-modal-cancel').addEventListener('click', () => el('delete-modal').close());
+    el('delete-modal-confirm').addEventListener('click', confirmDelete);
+
+    el('cred-filters').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-filter]');
+      if (!btn) return;
+      state.credFilter = btn.getAttribute('data-filter') || 'all';
+      el('cred-filters').querySelectorAll('button[data-filter]').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderCredentials();
+    });
+
+    el('cred-search').addEventListener('input', (ev) => {
+      state.credSearch = ev.target.value;
+      renderCredentials();
+    });
+
+    el('cred-sort').addEventListener('change', (ev) => {
+      state.credSort = ev.target.value;
+      renderCredentials();
+    });
+
+    el('cred-rows').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-cred-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-cred-action');
+      const handle = btn.getAttribute('data-handle');
+      if (!handle) return;
+      if (action === 'dry-run') rotateCred(handle, true);
+      else if (action === 'rotate') rotateCred(handle, false);
+      else if (action === 'edit') openEditModal(handle);
+      else if (action === 'delete') openDeleteModal(handle);
+    });
+
+    el('hitl-items').addEventListener('click', (ev) => {
+      const toggleBtn = ev.target.closest('button[data-hitl-toggle]');
+      if (toggleBtn) {
+        const reqId = toggleBtn.getAttribute('data-hitl-toggle');
+        const input = el(`otp-${reqId}`);
+        if (input) {
+          const showing = input.type === 'text';
+          input.type = showing ? 'password' : 'text';
+          toggleBtn.textContent = showing ? 'Show' : 'Hide';
+        }
+        return;
+      }
+      const actionBtn = ev.target.closest('button[data-hitl-action]');
+      if (!actionBtn) return;
+      const decision = actionBtn.getAttribute('data-hitl-action');
+      const reqId = actionBtn.getAttribute('data-request-id');
+      if (reqId && decision) respondHitl(reqId, decision);
+    });
+
+    el('audit-filters').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-audit-cat]');
+      if (!btn) return;
+      state.auditCat = btn.getAttribute('data-audit-cat') || 'all';
+      el('audit-filters').querySelectorAll('button[data-audit-cat]').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderAudit();
+    });
+
+    el('audit-search').addEventListener('input', (ev) => {
+      state.auditSearch = ev.target.value;
+      renderAudit();
+    });
+
+    window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshAll().catch(() => {});
+      }
+    }, 15000);
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    wireEvents();
+    refreshAll().catch((err) => setToast('Dashboard error: ' + err.message, true));
+  });
+})();

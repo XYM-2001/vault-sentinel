@@ -3,27 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import pathlib
-from typing import Optional
+from typing import Any, Callable, Optional, TypeVar
 
 import click
 
 from .agent import BlindRotationAgent
 from .audit import TamperEvidentAuditLog
-from .broker import SecretBroker
-from .crypto import DEFAULT_KDF, FAST_TEST_KDF
-from .daemon import SentinelDaemon
+from .broker import DomainPinningError, SecretBroker
+from .crypto import DEFAULT_KDF, FAST_TEST_KDF, VaultAuthError
+from .daemon import SentinelDaemon, generate_systemd_unit
 from .dashboard.app import assert_loopback_host, create_dashboard_app, run_dashboard
 from .detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
+from .llm.base import LLMProvider
 from .llm.deterministic import DeterministicRuleProvider
 from .llm.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider
 from .llm.local_openai import OpenAICompatibleProvider
-from .models import HitlPrompt
+from .models import (
+    HitlPrompt,
+    PasswordPolicy,
+    RotationProgressEvent,
+    compute_vault_health_score,
+)
 from .redaction import RedactionFirewall
+from .vault.base import CredentialNotFoundError, VaultError, VaultLockedError
 from .vault.importers import ChromeCSVImporter
 from .vault.local import LocalEncryptedVault
+
+
+F = TypeVar("F", bound=Callable[..., Any])
 
 
 def _default_dir() -> pathlib.Path:
@@ -31,19 +42,52 @@ def _default_dir() -> pathlib.Path:
 
 
 def _default_vault() -> str:
-    return str(_default_dir() / "default.vault")
+    return os.environ.get("VAULT_SENTINEL_VAULT") or str(_default_dir() / "default.vault")
 
 
 def _default_audit() -> str:
-    return str(_default_dir() / "audit.jsonl")
+    return os.environ.get("VAULT_SENTINEL_AUDIT_LOG") or str(_default_dir() / "audit.jsonl")
 
 
-def _resolve_passphrase(passphrase_env: Optional[str], *, confirm: bool = False) -> str:
+def _handle_cli_errors(fn: F) -> F:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except click.ClickException:
+            raise
+        except (
+            VaultAuthError,
+            CredentialNotFoundError,
+            VaultLockedError,
+            DomainPinningError,
+            VaultError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            raise click.ClickException(str(exc)) from exc
+        except KeyboardInterrupt:
+            click.echo("\nInterrupted.", err=True)
+            raise SystemExit(130)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _resolve_passphrase(
+    passphrase_env: Optional[str],
+    *,
+    confirm: bool = False,
+    prompt_text: str = "Master passphrase",
+) -> str:
     if passphrase_env:
         val = os.environ.get(passphrase_env, "")
         if val:
             return val
-    return click.prompt("Master passphrase", hide_input=True, confirmation_prompt=confirm)
+    elif not confirm:
+        default_env_val = os.environ.get("VAULT_SENTINEL_PASSPHRASE", "")
+        if default_env_val:
+            return default_env_val
+    return click.prompt(prompt_text, hide_input=True, confirmation_prompt=confirm)
 
 
 def _open_broker(
@@ -59,16 +103,32 @@ def _open_broker(
     return vault, broker
 
 
+def _make_llm_factory(
+    provider: str,
+    model: Optional[str],
+    base_url: str,
+) -> Callable[[], LLMProvider]:
+    if provider == "gemini":
+        return lambda: GeminiProvider(model=model or DEFAULT_GEMINI_MODEL)
+    if provider == "local":
+        return lambda: OpenAICompatibleProvider(base_url=base_url, model=model or "qwen2.5:14b")
+    return lambda: DeterministicRuleProvider()
+
+
 async def _terminal_hitl_handler(prompt: HitlPrompt) -> str:
-    click.echo(f"\n[HITL REQUIRED] Handle={prompt.handle} Reason={prompt.reason}")
-    click.echo(f"URL: {prompt.current_url}")
-    click.echo(f"Message: {prompt.message}")
+    click.echo(f"\n[HITL REQUIRED] Handle={prompt.handle} Reason={prompt.reason}", err=True)
+    click.echo(f"URL: {prompt.current_url}", err=True)
+    click.echo(f"Message: {prompt.message}", err=True)
     choice = click.prompt(
-        "Type 'approve', 'abort', or paste a one-time code",
+        "Type 'approve', 'abort', or 'otp' to enter a one-time code",
         default="approve",
     ).strip()
-    if choice.lower() in {"approve", "approved", "resume", "abort", "cancel"}:
+    lowered = choice.lower()
+    if lowered in {"approve", "approved", "resume", "abort", "cancel"}:
         return choice
+    if lowered == "otp":
+        code = click.prompt("One-time verification code", hide_input=True).strip()
+        return f"otp:{code}"
     return f"otp:{choice}"
 
 
@@ -82,6 +142,7 @@ def main() -> None:
 @click.option("--audit-log", default=_default_audit, show_default=True, help="Path to audit JSONL file.")
 @click.option("--passphrase-env", default=None, help="Read master passphrase from environment variable.")
 @click.option("--overwrite", is_flag=True, help="Overwrite an existing vault file.")
+@_handle_cli_errors
 def init(vault: str, audit_log: str, passphrase_env: Optional[str], overwrite: bool) -> None:
     """Create a new Argon2id + AES-256-GCM encrypted vault."""
     passphrase = _resolve_passphrase(passphrase_env, confirm=True)
@@ -98,7 +159,7 @@ def init(vault: str, audit_log: str, passphrase_env: Optional[str], overwrite: b
     )
     audit.log_event("vault.initialized", details={"vault_path": str(vault)})
     enc_vault.lock()
-    click.echo(f"Initialized encrypted vault at {vault}")
+    click.secho(f"Initialized encrypted vault at {vault}", fg="green")
 
 
 @main.command()
@@ -110,6 +171,7 @@ def init(vault: str, audit_log: str, passphrase_env: Optional[str], overwrite: b
 @click.option("--change-url", default=None, help="Optional password change URL.")
 @click.option("--username", required=True, help="Account username or email.")
 @click.option("--password-env", default=None, help="Optional env var holding entry password.")
+@_handle_cli_errors
 def add(
     vault: str,
     audit_log: str,
@@ -145,29 +207,208 @@ def add(
         enc_vault.lock()
 
 
+@main.command()
+@click.argument("handle")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--site", default=None, help="Updated display name.")
+@click.option("--login-url", default=None, help="Updated login URL.")
+@click.option("--change-url", default=None, help="Updated password change URL.")
+@click.option("--clear-change-url", is_flag=True, help="Remove existing password change URL.")
+@click.option("--allowed-domain", "allowed_domains", multiple=True, help="Explicit pinned domain (repeatable).")
+@click.option("--notes", default=None, help="Updated non-secret note.")
+@_handle_cli_errors
+def edit(
+    handle: str,
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    site: Optional[str],
+    login_url: Optional[str],
+    change_url: Optional[str],
+    clear_change_url: bool,
+    allowed_domains: tuple[str, ...],
+    notes: Optional[str],
+) -> None:
+    """Update non-secret metadata for an existing vault handle."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    try:
+        kwargs: dict[str, Any] = {}
+        if site is not None:
+            kwargs["site_name"] = site
+        if login_url is not None:
+            kwargs["login_url"] = login_url
+        if clear_change_url:
+            kwargs["change_password_url"] = None
+        elif change_url is not None:
+            kwargs["change_password_url"] = change_url
+        if allowed_domains:
+            kwargs["allowed_domains"] = list(allowed_domains)
+        if notes is not None:
+            kwargs["notes_redacted"] = str(broker.sanitize_for_llm(notes, context="cli.edit_notes"))
+        if not kwargs:
+            raise click.ClickException("Provide at least one field to update.")
+        updated = enc_vault.update_entry(handle, **kwargs)
+        broker.audit_log.log_event(
+            "vault.entry_updated",
+            handle=handle,
+            details={"fields": sorted(kwargs.keys())},
+        )
+        click.echo(
+            f"Updated handle={updated.handle} site={updated.site_name} "
+            f"domains={','.join(updated.allowed_domains)}"
+        )
+    finally:
+        enc_vault.lock()
+
+
+@main.command()
+@click.argument("handle")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--yes", is_flag=True, help="Skip confirmation prompt.")
+@_handle_cli_errors
+def remove(
+    handle: str,
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    yes: bool,
+) -> None:
+    """Remove a credential from the encrypted vault."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    try:
+        view = broker.get_credential_view(handle)
+        if not yes:
+            click.confirm(
+                f"Delete {view.handle} ({view.site_name}, {view.username_masked}) from vault?",
+                abort=True,
+            )
+        removed = enc_vault.delete_entry(handle)
+        broker.audit_log.log_event(
+            "vault.entry_deleted",
+            handle=handle,
+            details={"site_name": removed.site_name},
+        )
+        click.echo(f"Removed handle={removed.handle} site={removed.site_name}")
+    finally:
+        enc_vault.lock()
+
+
+@main.command("rekey")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None, help="Env var holding current master passphrase.")
+@click.option("--new-passphrase-env", default=None, help="Env var holding new master passphrase.")
+@_handle_cli_errors
+def rekey(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    new_passphrase_env: Optional[str],
+) -> None:
+    """Re-encrypt the vault with a new master passphrase and fresh Argon2id salt."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    try:
+        new_passphrase = _resolve_passphrase(
+            new_passphrase_env,
+            confirm=True,
+            prompt_text="New master passphrase",
+        )
+        enc_vault.change_master_passphrase(new_passphrase)
+        broker.audit_log.log_event("vault.rekeyed", details={"vault_path": str(vault)})
+        click.secho("Vault master passphrase updated and re-encrypted cleanly.", fg="green")
+    finally:
+        enc_vault.lock()
+
+
 @main.command("list")
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option(
+    "--filter",
+    "status_filter",
+    type=click.Choice(["all", "compromised", "reused", "weak", "healthy"]),
+    default="all",
+    show_default=True,
+)
 @click.option("--json-out", is_flag=True, help="Print blind views as JSON.")
-def list_cmd(vault: str, audit_log: str, passphrase_env: Optional[str], json_out: bool) -> None:
+@_handle_cli_errors
+def list_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    status_filter: str,
+    json_out: bool,
+) -> None:
     """List vault credentials as blind metadata handles (never passwords)."""
     enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
     try:
         views = broker.list_credentials()
+
+        def _risk_key(v: Any) -> tuple[int, str]:
+            if v.compromised:
+                return (0, v.site_name.lower())
+            if "reused_password" in v.hygiene_issues:
+                return (1, v.site_name.lower())
+            if v.hygiene_issues:
+                return (2, v.site_name.lower())
+            return (3, v.site_name.lower())
+
+        views.sort(key=_risk_key)
+
+        if status_filter == "compromised":
+            filtered = [v for v in views if v.compromised]
+        elif status_filter == "reused":
+            filtered = [v for v in views if "reused_password" in v.hygiene_issues]
+        elif status_filter == "weak":
+            filtered = [
+                v
+                for v in views
+                if any(
+                    i in v.hygiene_issues
+                    for i in (
+                        "short_password",
+                        "low_complexity",
+                        "low_entropy",
+                        "predictable_pattern",
+                        "stale_password",
+                    )
+                )
+            ]
+        elif status_filter == "healthy":
+            filtered = [v for v in views if not v.compromised and not v.hygiene_issues]
+        else:
+            filtered = views
+
         if json_out:
-            click.echo(json.dumps([v.model_dump() for v in views], indent=2))
+            click.echo(json.dumps([v.model_dump() for v in filtered], indent=2))
             return
         if not views:
             click.echo("Vault is empty.")
             return
-        for v in views:
+
+        score = compute_vault_health_score(views)
+        comp_cnt = sum(1 for v in views if v.compromised)
+        flag_cnt = sum(1 for v in views if v.hygiene_issues)
+        click.echo(
+            f"Vault Health: {score}/100 ({len(views)} total, compromised={comp_cnt}, hygiene_flagged={flag_cnt})"
+        )
+        if not filtered:
+            click.echo(f"No credentials match filter '{status_filter}'.")
+            return
+        for v in filtered:
             flags = []
             if v.compromised:
                 flags.append(f"COMPROMISED({v.breach_count or 'alert'})")
             flags.extend(v.hygiene_issues)
             status = ",".join(flags) if flags else "OK"
-            click.echo(f"{v.handle}  {v.site_name:<20}  {v.username_masked:<24}  [{status}]")
+            color = "red" if v.compromised else ("yellow" if flags else "green")
+            badge = click.style(f"[{status}]", fg=color)
+            click.echo(f"{v.handle}  {v.site_name:<20}  {v.username_masked:<24}  {badge}")
     finally:
         enc_vault.lock()
 
@@ -178,6 +419,7 @@ def list_cmd(vault: str, audit_log: str, passphrase_env: Optional[str], json_out
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
 @click.option("--shred-source", is_flag=True, help="Securely overwrite and delete CSV after import.")
+@_handle_cli_errors
 def import_csv(
     csv_path: str,
     vault: str,
@@ -185,7 +427,7 @@ def import_csv(
     passphrase_env: Optional[str],
     shred_source: bool,
 ) -> None:
-    """Import Chrome / Google Password Manager CSV export into the encrypted vault."""
+    """Import Chrome / Google Password Manager / Bitwarden / Firefox CSV export."""
     enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
     try:
         summary = ChromeCSVImporter.import_csv(csv_path, enc_vault, shred_source=shred_source)
@@ -214,6 +456,7 @@ def import_csv(
 @click.option("--alerts-dir", default=None, help="Directory of exported .eml / .mbox alerts.")
 @click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup.")
 @click.option("--json-out", is_flag=True, help="Output ScanReport JSON.")
+@_handle_cli_errors
 def scan(
     vault: str,
     audit_log: str,
@@ -239,8 +482,15 @@ def scan(
             f"compromised={report.compromised_count}, hygiene_flagged={report.hygiene_flagged_count}, "
             f"alerts_processed={report.alerts_processed}"
         )
+        for warning in report.warnings:
+            click.secho(f"  [WARNING] {warning}", fg="yellow")
         for f in report.findings:
-            click.echo(f"  - [{f.severity.upper()}] {f.handle} ({f.site_name}) [{f.source}]: {f.summary}")
+            sev_color = "red" if f.severity in ("critical", "high") else ("yellow" if f.severity == "medium" else "cyan")
+            sev_badge = click.style(f"[{f.severity.upper()}]", fg=sev_color)
+            click.echo(f"  - {sev_badge} {f.handle} ({f.site_name}) [{f.source}]: {f.summary}")
+        if report.compromised_count > 0:
+            first_comp = next((f.handle for f in report.findings if f.source in ("hibp", "email_alert")), "<handle>")
+            click.echo(f"Next step: run 'vault-sentinel rotate {first_comp}' to rotate compromised credentials.")
     finally:
         enc_vault.lock()
 
@@ -250,6 +500,7 @@ def scan(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@_handle_cli_errors
 def parse_alert(
     eml_path: str,
     vault: str,
@@ -296,6 +547,11 @@ def parse_alert(
 @click.option("--headless/--headed", default=True, show_default=True)
 @click.option("--dry-run", is_flag=True)
 @click.option("--no-verify-relogin", is_flag=True)
+@click.option("--verify-hibp", is_flag=True, help="Check generated candidate against HIBP k-anonymity.")
+@click.option("--length", default=24, show_default=True, type=click.IntRange(12, 128), help="Generated password length.")
+@click.option("--no-symbols", is_flag=True, help="Exclude symbols when generating candidate password.")
+@click.option("--json-out", is_flag=True, help="Print RotationResult JSON only.")
+@_handle_cli_errors
 def rotate(
     handle: str,
     vault: str,
@@ -307,31 +563,47 @@ def rotate(
     headless: bool,
     dry_run: bool,
     no_verify_relogin: bool,
+    verify_hibp: bool,
+    length: int,
+    no_symbols: bool,
+    json_out: bool,
 ) -> None:
     """Rotate a credential using the blind browser agent."""
     enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
     try:
-        if provider == "gemini":
-            llm = GeminiProvider(model=model or DEFAULT_GEMINI_MODEL)
-        elif provider == "local":
-            llm = OpenAICompatibleProvider(base_url=base_url, model=model or "qwen2.5:14b")
-        else:
-            llm = DeterministicRuleProvider()
-
+        llm = _make_llm_factory(provider, model, base_url)()
         agent = BlindRotationAgent(
             broker,
             llm,
             headless=headless,
             hitl_handler=_terminal_hitl_handler,
         )
+        policy = PasswordPolicy(length=length, include_symbols=not no_symbols)
+
+        def _print_progress(ev: RotationProgressEvent) -> None:
+            if not json_out:
+                step_tag = f"[{ev.step}/{ev.max_steps}] " if ev.max_steps else ""
+                click.echo(f"  {step_tag}{ev.stage}: {ev.message}", err=True)
+
         result = asyncio.run(
             agent.rotate_credential(
                 handle,
+                policy=policy,
                 dry_run=dry_run,
                 verify_relogin=not no_verify_relogin,
+                verify_hibp=verify_hibp,
+                on_progress=_print_progress,
             )
         )
-        click.echo(json.dumps(result.model_dump(), indent=2))
+        if json_out:
+            click.echo(json.dumps(result.model_dump(), indent=2))
+            return
+        color = "green" if result.status in ("rotated", "dry_run") else "red"
+        click.secho(
+            f"Rotation {result.status.upper()} for {result.handle} "
+            f"(steps={result.steps_taken}, verified_relogin={result.verified_relogin}): {result.message}",
+            fg=color,
+        )
     finally:
         enc_vault.lock()
 
@@ -344,6 +616,7 @@ def rotate(
 @click.option("--alerts-dir", default=None)
 @click.option("--once", is_flag=True, help="Run one scan cycle and exit.")
 @click.option("--no-hibp", is_flag=True)
+@_handle_cli_errors
 def daemon(
     vault: str,
     audit_log: str,
@@ -380,33 +653,172 @@ def daemon(
 @click.option("--passphrase-env", default=None)
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8765, show_default=True, type=int)
+@click.option(
+    "--provider",
+    type=click.Choice(["deterministic", "gemini", "local"]),
+    default="deterministic",
+    show_default=True,
+)
+@click.option("--model", default=None, help="Model name for gemini or local provider.")
+@click.option("--base-url", default="http://127.0.0.1:11434/v1", help="Base URL for local OpenAI provider.")
+@click.option("--alerts-dir", default=None, help="Directory of exported .eml / .mbox alerts.")
+@click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup in dashboard scans.")
+@click.option("--headless/--headed", default=True, show_default=True)
+@click.option("--open", "open_browser", is_flag=True, help="Open the dashboard URL in your default browser.")
+@_handle_cli_errors
 def dashboard(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
     host: str,
     port: int,
+    provider: str,
+    model: Optional[str],
+    base_url: str,
+    alerts_dir: Optional[str],
+    no_hibp: bool,
+    headless: bool,
+    open_browser: bool,
 ) -> None:
     """Launch the local-only web dashboard (refuses non-loopback hosts)."""
     assert_loopback_host(host)
     enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
     try:
-        svc = SentinelDaemon(broker)
-        app = create_dashboard_app(broker, svc)
-        click.echo(f"Vault Sentinel Dashboard: http://{host}:{port}/?token={app.state.auth_token}")
+        svc = SentinelDaemon(
+            broker,
+            alerts_dir=alerts_dir,
+            hibp_enabled=not no_hibp,
+        )
+        llm_factory = _make_llm_factory(provider, model, base_url)
+        app = create_dashboard_app(
+            broker,
+            svc,
+            llm_factory=llm_factory,
+            provider_name=provider,
+            headless=headless,
+        )
+        url = f"http://{host}:{port}/"
+        click.echo(f"Vault Sentinel Dashboard ({provider}): {url}")
+        click.echo("Session authentication token is embedded directly in the loopback page.")
+        if open_browser:
+            click.launch(url)
         run_dashboard(app, host=host, port=port)
     finally:
         enc_vault.lock()
 
 
+@main.command("status")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--json-out", is_flag=True, help="Print diagnostics as JSON.")
+@_handle_cli_errors
+def status_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    json_out: bool,
+) -> None:
+    """Inspect vault posture, audit integrity, Playwright browser, and LLM readiness."""
+    vault_path = pathlib.Path(vault)
+    audit_path = pathlib.Path(audit_log)
+    log = TamperEvidentAuditLog(audit_path) if audit_path.exists() else None
+    chain_valid, chain_errors = log.verify_chain() if log is not None else (True, [])
+
+    playwright_ready = False
+    try:
+        import playwright  # noqa: F401
+        playwright_ready = True
+    except Exception:
+        playwright_ready = False
+
+    pass_env_val = (
+        os.environ.get(passphrase_env, "")
+        if passphrase_env
+        else os.environ.get("VAULT_SENTINEL_PASSPHRASE", "")
+    )
+    vault_info: dict[str, Any] = {
+        "exists": vault_path.exists(),
+        "unlocked": False,
+        "health_score": None,
+        "total_credentials": None,
+        "compromised_count": None,
+    }
+    if vault_path.exists() and pass_env_val:
+        enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+        try:
+            views = broker.list_credentials()
+            vault_info = {
+                "exists": True,
+                "unlocked": True,
+                "health_score": compute_vault_health_score(views),
+                "total_credentials": len(views),
+                "compromised_count": sum(1 for v in views if v.compromised),
+                "hygiene_flagged_count": sum(1 for v in views if v.hygiene_issues),
+            }
+        finally:
+            enc_vault.lock()
+
+    payload = {
+        "vault_path": str(vault_path),
+        "vault": vault_info,
+        "audit_log_exists": audit_path.exists(),
+        "audit_chain_valid": chain_valid,
+        "audit_errors_count": len(chain_errors),
+        "playwright_installed": playwright_ready,
+        "gemini_api_key_configured": bool(os.environ.get("GEMINI_API_KEY")),
+    }
+    if json_out:
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    click.echo(f"Vault file       : {vault_path} ({'present' if vault_info['exists'] else 'not initialized'})")
+    if vault_info["unlocked"]:
+        click.echo(
+            f"Vault posture    : {vault_info['health_score']}/100 "
+            f"(credentials={vault_info['total_credentials']}, compromised={vault_info['compromised_count']})"
+        )
+    elif vault_info["exists"]:
+        click.echo("Vault posture    : locked (set --passphrase-env or VAULT_SENTINEL_PASSPHRASE to inspect)")
+    audit_state = "OK" if chain_valid else f"TAMPERED ({len(chain_errors)} errors)"
+    click.echo(f"Audit log        : {audit_path} ({audit_state})")
+    click.echo(f"Playwright       : {'ready' if playwright_ready else 'missing'}")
+    click.echo(
+        f"Gemini API key   : {'configured' if payload['gemini_api_key_configured'] else 'not set (deterministic/local ready)'}"
+    )
+
+
+@main.command("systemd-unit")
+@click.option("--vault", default="%h/.vault-sentinel/default.vault", show_default=True)
+@click.option("--audit-log", default="%h/.vault-sentinel/audit.jsonl", show_default=True)
+@click.option("--passphrase-env", default="VAULT_SENTINEL_PASSPHRASE", show_default=True)
+@click.option("--interval", default=3600, show_default=True, type=int)
+def systemd_unit(
+    vault: str,
+    audit_log: str,
+    passphrase_env: str,
+    interval: int,
+) -> None:
+    """Print a systemd --user unit template for background leak monitoring."""
+    click.echo(
+        generate_systemd_unit(
+            vault_path=vault,
+            audit_log=audit_log,
+            passphrase_env=passphrase_env,
+            interval_seconds=interval,
+        )
+    )
+
+
 @main.command("verify-audit")
 @click.option("--audit-log", default=_default_audit, show_default=True)
+@_handle_cli_errors
 def verify_audit(audit_log: str) -> None:
     """Verify the SHA-256 hash chain of the audit log."""
     log = TamperEvidentAuditLog(audit_log)
     valid, errors = log.verify_chain()
     if valid:
-        click.echo(f"Audit log verified OK: {audit_log}")
+        click.secho(f"Audit log verified OK: {audit_log}", fg="green")
         return
     for err in errors:
         click.echo(f"ERROR: {err}", err=True)

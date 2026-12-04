@@ -1,279 +1,302 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="sentinel-token" content="__SENTINEL_TOKEN__" />
   <title>Vault Sentinel — Blind Security Dashboard</title>
-  <style>
-    :root {
-      --bg: #0b1117;
-      --panel: #121a24;
-      --border: #243244;
-      --text: #e6edf3;
-      --muted: #8b9bb0;
-      --accent: #38bdf8;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --danger: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    .container { max-width: 1120px; margin: 0 auto; padding: 24px; }
-    header {
-      display: flex; flex-wrap: wrap; gap: 16px;
-      align-items: center; justify-content: space-between;
-      margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
-    }
-    h1 { margin: 0; font-size: 1.4rem; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); font-size: 0.88rem; }
-    .toolbar { display: flex; gap: 10px; align-items: center; }
-    button {
-      background: var(--accent); color: #05131e; border: 0;
-      border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer;
-    }
-    button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); }
-    button.danger { background: var(--danger); color: #fff; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 14px; margin-bottom: 24px;
-    }
-    .card {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: 10px; padding: 16px;
-    }
-    .kpi-label { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
-    .kpi-val { font-size: 1.8rem; font-weight: 700; margin-top: 4px; }
-    .badge {
-      display: inline-block; padding: 2px 8px; border-radius: 999px;
-      font-size: 0.75rem; font-weight: 600; margin-right: 4px;
-    }
-    .badge.ok { background: rgba(34,197,94,.16); color: var(--ok); }
-    .badge.warn { background: rgba(245,158,11,.16); color: var(--warn); }
-    .badge.danger { background: rgba(239,68,68,.18); color: var(--danger); }
-    .panel {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: 10px; padding: 18px; margin-bottom: 20px; overflow-x: auto;
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
-    code { background: #0d1520; padding: 2px 6px; border-radius: 5px; font-size: 0.84rem; }
-    .hitl-banner {
-      border: 1px solid var(--warn); background: rgba(245, 158, 11, 0.08);
-      border-radius: 10px; padding: 16px; margin-bottom: 20px; display: none;
-    }
-    .hitl-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
-    input[type="text"] {
-      background: #0b1117; color: var(--text); border: 1px solid var(--border);
-      border-radius: 6px; padding: 7px 10px;
-    }
-    .toast { color: var(--accent); font-size: 0.88rem; min-height: 22px; margin-bottom: 12px; }
-  </style>
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div>
-        <h1>Vault Sentinel</h1>
-        <div class="sub">Zero-Knowledge Credential Monitor &amp; Blind Rotation Console (Loopback Only)</div>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">VS</div>
+        <div>
+          <h1>Vault Sentinel</h1>
+          <p class="subtitle">Zero-Knowledge Credential Monitor &amp; Blind Rotation Console (Loopback Only)</p>
+        </div>
       </div>
       <div class="toolbar">
-        <span id="chain-badge" class="badge ok">Audit Chain: Checking...</span>
-        <button id="scan-btn" onclick="triggerScan()">Scan Now</button>
-        <button class="secondary" onclick="refreshAll()">Refresh</button>
+        <span id="provider-badge" class="chip">Planner: —</span>
+        <span id="chain-badge" class="badge neutral">Audit Chain: Checking…</span>
+        <button id="scan-btn" type="button" class="btn btn-primary">Scan Vault</button>
+        <button id="add-cred-btn" type="button" class="btn btn-secondary">+ Add Credential</button>
+        <button id="import-btn" type="button" class="btn btn-secondary">Import</button>
+        <button id="refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
+        <button id="theme-toggle-btn" type="button" class="btn btn-ghost" aria-label="Toggle color theme">Light Mode</button>
       </div>
     </header>
 
-    <div id="toast" class="toast"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-    <div id="hitl-banner" class="hitl-banner">
-      <strong>Human Intervention Required</strong>
-      <div id="hitl-items"></div>
-    </div>
-
-    <section class="grid">
-      <div class="card"><div class="kpi-label">Credentials</div><div id="kpi-total" class="kpi-val">-</div></div>
-      <div class="card"><div class="kpi-label">Compromised</div><div id="kpi-compromised" class="kpi-val">-</div></div>
-      <div class="card"><div class="kpi-label">Reused</div><div id="kpi-reused" class="kpi-val">-</div></div>
-      <div class="card"><div class="kpi-label">Weak / Stale</div><div id="kpi-weak" class="kpi-val">-</div></div>
-      <div class="card"><div class="kpi-label">Firewall Redactions</div><div id="kpi-redactions" class="kpi-val">-</div></div>
+    <section id="warnings-banner" class="banner banner-warn hidden" aria-live="polite">
+      <div class="banner-head">
+        <strong>Scan Warnings</strong>
+      </div>
+      <ul id="warnings-list" class="warnings-list"></ul>
     </section>
 
-    <section class="panel">
-      <h2 style="margin-top:0;font-size:1.05rem;">Vault Posture (Blind Metadata Only)</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Handle</th>
-            <th>Site</th>
-            <th>Masked User</th>
-            <th>Pinned Domains</th>
-            <th>Status</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody id="cred-rows"></tbody>
-      </table>
+    <section id="active-rotations-bar" class="banner banner-info hidden" aria-live="polite">
+      <div class="banner-head">
+        <strong>Live Blind Rotation Activity</strong>
+      </div>
+      <div id="active-rotations-list" class="activity-list"></div>
     </section>
 
-    <section class="panel">
-      <h2 style="margin-top:0;font-size:1.05rem;">Tamper-Evident Audit Log</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Seq</th>
-            <th>Timestamp</th>
-            <th>Event</th>
-            <th>Handle</th>
-            <th>Details</th>
-          </tr>
-        </thead>
-        <tbody id="audit-rows"></tbody>
-      </table>
+    <section id="hitl-banner" class="banner banner-warn hidden" aria-live="assertive">
+      <div class="banner-head">
+        <strong>Human Intervention Required (2FA / CAPTCHA Gate)</strong>
+        <span class="sub">Complete verification or supply an optional one-time code directly inside the trusted boundary.</span>
+      </div>
+      <div id="hitl-items" class="hitl-list"></div>
+    </section>
+
+    <section class="posture-grid" aria-label="Vault security posture">
+      <article class="card health-card">
+        <div class="health-ring-wrap">
+          <svg class="health-ring" viewBox="0 0 96 96" aria-hidden="true">
+            <circle class="ring-track" cx="48" cy="48" r="38"></circle>
+            <circle id="health-ring-arc" class="ring-fill" cx="48" cy="48" r="38"></circle>
+          </svg>
+          <div id="health-score-val" class="health-score-num">—</div>
+        </div>
+        <div class="health-meta">
+          <div class="kpi-label">Vault Health Score</div>
+          <div id="health-summary" class="health-summary">Loading posture…</div>
+          <div id="last-scan-meta" class="sub">Last scan: not yet run</div>
+        </div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Compromised</div>
+        <div id="kpi-compromised" class="kpi-val kpi-danger">—</div>
+        <div id="kpi-total-sub" class="sub">of — credentials</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Reused</div>
+        <div id="kpi-reused" class="kpi-val kpi-warn">—</div>
+        <div class="sub">Blind HMAC-SHA-256 matches</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Weak / Stale</div>
+        <div id="kpi-weak" class="kpi-val">—</div>
+        <div class="sub">Entropy, pattern, or age flags</div>
+      </article>
+
+      <article class="card kpi-card">
+        <div class="kpi-label">Firewall Redactions</div>
+        <div id="kpi-redactions" class="kpi-val kpi-ok">—</div>
+        <div class="sub">Blocked secret leaks</div>
+      </article>
+    </section>
+
+    <section class="panel" aria-labelledby="workbench-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="workbench-heading">Credential Workbench (Blind Metadata Only)</h2>
+          <p class="sub">Plaintext passwords stay sealed inside Argon2id/AES-256-GCM and are never sent to this browser UI or any LLM.</p>
+        </div>
+        <label class="toggle-inline">
+          <input id="verify-relogin-toggle" type="checkbox" checked />
+          <span>Verify re-login before committing</span>
+        </label>
+      </div>
+
+      <div class="controls-bar">
+        <div id="cred-filters" class="pill-group" role="tablist" aria-label="Filter credentials">
+          <button type="button" class="pill active" data-filter="all">All <span id="count-all" class="pill-count">0</span></button>
+          <button type="button" class="pill" data-filter="compromised">Compromised <span id="count-compromised" class="pill-count">0</span></button>
+          <button type="button" class="pill" data-filter="reused">Reused <span id="count-reused" class="pill-count">0</span></button>
+          <button type="button" class="pill" data-filter="weak">Weak / Stale <span id="count-weak" class="pill-count">0</span></button>
+          <button type="button" class="pill" data-filter="healthy">Healthy <span id="count-healthy" class="pill-count">0</span></button>
+        </div>
+        <div class="controls-right">
+          <input id="cred-search" type="search" class="input-control" placeholder="Search handle, site, or domain…" aria-label="Search credentials" />
+          <select id="cred-sort" class="input-control" aria-label="Sort credentials">
+            <option value="risk">Sort: Risk Priority</option>
+            <option value="site">Sort: Site Name</option>
+            <option value="rotated">Sort: Last Rotated</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="cred-empty-state" class="empty-state hidden">
+        <h3>Your encrypted vault has no credentials yet</h3>
+        <p class="sub">Add a credential directly or import an exported Chrome, Bitwarden, or Firefox CSV to begin zero-knowledge leak scanning.</p>
+        <div class="empty-actions">
+          <button id="empty-add-btn" type="button" class="btn btn-primary">+ Add First Credential</button>
+          <button id="empty-import-btn" type="button" class="btn btn-secondary">Import CSV / Alert</button>
+        </div>
+      </div>
+
+      <div id="cred-table-wrap" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Handle</th>
+              <th>Site &amp; Login URL</th>
+              <th>Masked User</th>
+              <th>Pinned Domains</th>
+              <th>Posture</th>
+              <th class="col-actions">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="cred-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="audit-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="audit-heading">Tamper-Evident Audit Log</h2>
+          <p class="sub">SHA-256 hash-chained local trail scrubbed by RedactionFirewall.</p>
+        </div>
+        <div class="controls-right">
+          <div id="audit-filters" class="pill-group" role="tablist" aria-label="Filter audit events">
+            <button type="button" class="pill active" data-audit-cat="all">All</button>
+            <button type="button" class="pill" data-audit-cat="security">Security</button>
+            <button type="button" class="pill" data-audit-cat="rotation">Rotation</button>
+            <button type="button" class="pill" data-audit-cat="daemon">Scans</button>
+            <button type="button" class="pill" data-audit-cat="vault">Vault</button>
+          </div>
+          <input id="audit-search" type="search" class="input-control" placeholder="Filter events or handle…" aria-label="Search audit events" />
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>Timestamp</th>
+              <th>Event</th>
+              <th>Handle</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="audit-rows"></tbody>
+        </table>
+      </div>
     </section>
   </div>
 
-  <script>
-    const TOKEN = new URLSearchParams(window.location.search).get('token') || "__SENTINEL_TOKEN__";
-
-    async function api(path, options = {}) {
-      const headers = Object.assign({ 'X-Sentinel-Token': TOKEN }, options.headers || {});
-      if (options.body && !headers['Content-Type']) {
-        headers['Content-Type'] = 'application/json';
-      }
-      const res = await fetch(path, Object.assign({}, options, { headers }));
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
-      }
-      return res.json();
-    }
-
-    function setToast(msg) {
-      document.getElementById('toast').textContent = msg;
-    }
-
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    }
-
-    async function loadStatus() {
-      const st = await api('/api/status');
-      document.getElementById('kpi-total').textContent = st.total_credentials;
-      document.getElementById('kpi-compromised').textContent = st.compromised_count;
-      document.getElementById('kpi-reused').textContent = st.reused_count;
-      document.getElementById('kpi-weak').textContent = st.weak_count;
-      document.getElementById('kpi-redactions').textContent = st.redaction_interceptions;
-      const badge = document.getElementById('chain-badge');
-      badge.textContent = st.audit_chain_valid ? 'Audit Chain: Verified' : 'Audit Chain: TAMPERED';
-      badge.className = 'badge ' + (st.audit_chain_valid ? 'ok' : 'danger');
-    }
-
-    async function loadCredentials() {
-      const creds = await api('/api/credentials');
-      const tbody = document.getElementById('cred-rows');
-      tbody.innerHTML = creds.map(c => {
-        const badges = [];
-        if (c.compromised) badges.push(`<span class="badge danger">Compromised (${c.breach_count || 'alert'})</span>`);
-        for (const iss of c.hygiene_issues || []) {
-          badges.push(`<span class="badge warn">${escapeHtml(iss)}</span>`);
-        }
-        if (!badges.length) badges.push('<span class="badge ok">Healthy</span>');
-        return `<tr>
-          <td><code>${escapeHtml(c.handle)}</code></td>
-          <td>${escapeHtml(c.site_name)}</td>
-          <td><code>${escapeHtml(c.username_masked)}</code></td>
-          <td>${escapeHtml((c.allowed_domains || []).join(', '))}</td>
-          <td>${badges.join(' ')}</td>
-          <td>
-            <button class="secondary" onclick="rotateCred('${escapeHtml(c.handle)}', true)">Dry-Run</button>
-            <button onclick="rotateCred('${escapeHtml(c.handle)}', false)">Rotate</button>
-          </td>
-        </tr>`;
-      }).join('') || '<tr><td colspan="6" class="sub">No credentials stored yet.</td></tr>';
-    }
-
-    async function loadHitl() {
-      const items = await api('/api/hitl');
-      const banner = document.getElementById('hitl-banner');
-      const container = document.getElementById('hitl-items');
-      if (!items.length) {
-        banner.style.display = 'none';
-        container.innerHTML = '';
-        return;
-      }
-      banner.style.display = 'block';
-      container.innerHTML = items.map(p => `
-        <div class="hitl-row">
-          <span><code>${escapeHtml(p.handle)}</code> [${escapeHtml(p.reason)}]: ${escapeHtml(p.message)}</span>
-          <input type="text" id="otp-${escapeHtml(p.request_id)}" placeholder="Optional 2FA code" />
-          <button onclick="respondHitl('${escapeHtml(p.request_id)}', 'approve')">Approve / Resume</button>
-          <button class="danger" onclick="respondHitl('${escapeHtml(p.request_id)}', 'abort')">Abort</button>
+  <dialog id="cred-modal" class="modal" aria-labelledby="cred-modal-title">
+    <form id="cred-form" method="dialog" class="modal-card">
+      <div class="modal-header">
+        <h3 id="cred-modal-title">Add Credential</h3>
+        <button type="button" id="cred-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="cred-edit-handle" value="" />
+        <label class="field">
+          <span>Site Name</span>
+          <input id="cred-site-name" type="text" required placeholder="Example Portal" />
+        </label>
+        <label class="field">
+          <span>Login URL</span>
+          <input id="cred-login-url" type="url" required placeholder="https://app.example.com/login" />
+        </label>
+        <label class="field">
+          <span>Change Password URL (optional)</span>
+          <input id="cred-change-url" type="url" placeholder="https://app.example.com/settings/security" />
+        </label>
+        <div id="cred-secret-fields">
+          <label class="field">
+            <span>Username / Email</span>
+            <input id="cred-username" type="text" placeholder="user@example.com" />
+          </label>
+          <label class="toggle-inline field-check">
+            <input id="cred-gen-pw" type="checkbox" checked />
+            <span>Auto-generate strong 24-character password locally</span>
+          </label>
+          <label id="cred-manual-pw-wrap" class="field hidden">
+            <span>Account Password (write-only)</span>
+            <input id="cred-password" type="password" autocomplete="new-password" placeholder="Stored directly in encrypted vault" />
+          </label>
         </div>
-      `).join('');
-    }
+        <label class="field">
+          <span>Pinned Domains (comma-separated, optional)</span>
+          <input id="cred-domains" type="text" placeholder="app.example.com" />
+        </label>
+        <label class="field">
+          <span>Redacted Notes (optional, never store secrets here)</span>
+          <input id="cred-notes" type="text" placeholder="e.g., personal account" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="cred-modal-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="submit" id="cred-modal-submit" class="btn btn-primary">Save Credential</button>
+      </div>
+    </form>
+  </dialog>
 
-    async function loadAudit() {
-      const data = await api('/api/audit?limit=30');
-      const tbody = document.getElementById('audit-rows');
-      const rows = (data.entries || []).slice().reverse();
-      tbody.innerHTML = rows.map(e => `<tr>
-        <td>${escapeHtml(e.seq)}</td>
-        <td class="sub">${escapeHtml(e.timestamp)}</td>
-        <td><code>${escapeHtml(e.event_type)}</code></td>
-        <td>${e.handle ? `<code>${escapeHtml(e.handle)}</code>` : '-'}</td>
-        <td class="sub"><code>${escapeHtml(JSON.stringify(e.details || {}))}</code></td>
-      </tr>`).join('');
-    }
+  <dialog id="import-modal" class="modal" aria-labelledby="import-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="import-modal-title">Import Credentials &amp; Breach Alerts</h3>
+        <button type="button" id="import-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="pill-group" role="tablist" aria-label="Import mode">
+          <button type="button" id="tab-csv-btn" class="pill active">Password Manager CSV</button>
+          <button type="button" id="tab-eml-btn" class="pill">Breach Alert (.eml)</button>
+        </div>
 
-    async function triggerScan() {
-      setToast('Running zero-knowledge HIBP & hygiene scan...');
-      try {
-        const rep = await api('/api/scan', { method: 'POST' });
-        setToast(`Scan finished: ${rep.findings.length} finding(s) across ${rep.total_credentials} credential(s).`);
-        await refreshAll();
-      } catch (err) {
-        setToast('Scan failed: ' + err.message);
-      }
-    }
+        <div id="import-csv-pane" class="import-pane">
+          <p class="sub">Supports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports. Parsed in memory into your encrypted vault.</p>
+          <label class="field">
+            <span>Choose CSV file</span>
+            <input id="csv-file-input" type="file" accept=".csv,text/csv" />
+          </label>
+          <label class="field">
+            <span>Or paste CSV contents</span>
+            <textarea id="csv-text-input" rows="5" placeholder="name,url,username,password,note"></textarea>
+          </label>
+          <div id="csv-import-result" class="sub"></div>
+          <div class="modal-footer">
+            <button type="button" id="csv-import-submit" class="btn btn-primary">Import CSV</button>
+          </div>
+        </div>
 
-    async function rotateCred(handle, dryRun) {
-      setToast(`${dryRun ? 'Dry-run' : 'Rotation'} started for ${handle}...`);
-      try {
-        const res = await api(`/api/rotate/${encodeURIComponent(handle)}`, {
-          method: 'POST',
-          body: JSON.stringify({ dry_run: dryRun, verify_relogin: true }),
-        });
-        setToast(`${handle}: ${res.status} — ${res.message}`);
-        await refreshAll();
-      } catch (err) {
-        setToast('Rotation error: ' + err.message);
-      }
-    }
+        <div id="import-eml-pane" class="import-pane hidden">
+          <p class="sub">Parses Google Security / Breach notification emails locally, stripping recipient addresses and matching affected domains to vault handles.</p>
+          <label class="field">
+            <span>Choose .eml file</span>
+            <input id="eml-file-input" type="file" accept=".eml,message/rfc822,text/plain" />
+          </label>
+          <label class="field">
+            <span>Or paste raw .eml source</span>
+            <textarea id="eml-text-input" rows="5" placeholder="Subject: Security alert..."></textarea>
+          </label>
+          <div id="eml-parse-result" class="sub"></div>
+          <div class="modal-footer">
+            <button type="button" id="eml-parse-submit" class="btn btn-primary">Parse Alert</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
-    async function respondHitl(requestId, decision) {
-      const otpInput = document.getElementById(`otp-${requestId}`);
-      const otp = otpInput ? otpInput.value : '';
-      await api(`/api/hitl/${encodeURIComponent(requestId)}/respond`, {
-        method: 'POST',
-        body: JSON.stringify({ decision, otp: otp || null }),
-      });
-      setToast(`HITL ${requestId} -> ${decision}`);
-      await refreshAll();
-    }
+  <dialog id="delete-modal" class="modal" aria-labelledby="delete-modal-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h3 id="delete-modal-title">Delete Credential</h3>
+        <button type="button" id="delete-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <p id="delete-modal-desc">Remove this credential from the encrypted vault?</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="delete-modal-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="delete-modal-confirm" class="btn btn-danger">Delete Entry</button>
+      </div>
+    </div>
+  </dialog>
 
-    async function refreshAll() {
-      await Promise.all([loadStatus(), loadCredentials(), loadHitl(), loadAudit()]);
-    }
-
-    refreshAll().catch(err => setToast('Dashboard error: ' + err.message));
-  </script>
+  <script src="/static/app.js"></script>
 </body>
 </html>
