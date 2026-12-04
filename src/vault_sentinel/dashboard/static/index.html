@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vault Sentinel — Blind Security Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1117;
+      --panel: #121a24;
+      --border: #243244;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 16px;
+      align-items: center; justify-content: space-between;
+      margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 1.4rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.88rem; }
+    .toolbar { display: flex; gap: 10px; align-items: center; }
+    button {
+      background: var(--accent); color: #05131e; border: 0;
+      border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer;
+    }
+    button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); }
+    button.danger { background: var(--danger); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px; margin-bottom: 24px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 16px;
+    }
+    .kpi-label { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .kpi-val { font-size: 1.8rem; font-weight: 700; margin-top: 4px; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 0.75rem; font-weight: 600; margin-right: 4px;
+    }
+    .badge.ok { background: rgba(34,197,94,.16); color: var(--ok); }
+    .badge.warn { background: rgba(245,158,11,.16); color: var(--warn); }
+    .badge.danger { background: rgba(239,68,68,.18); color: var(--danger); }
+    .panel {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 18px; margin-bottom: 20px; overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
+    code { background: #0d1520; padding: 2px 6px; border-radius: 5px; font-size: 0.84rem; }
+    .hitl-banner {
+      border: 1px solid var(--warn); background: rgba(245, 158, 11, 0.08);
+      border-radius: 10px; padding: 16px; margin-bottom: 20px; display: none;
+    }
+    .hitl-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+    input[type="text"] {
+      background: #0b1117; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 7px 10px;
+    }
+    .toast { color: var(--accent); font-size: 0.88rem; min-height: 22px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Vault Sentinel</h1>
+        <div class="sub">Zero-Knowledge Credential Monitor &amp; Blind Rotation Console (Loopback Only)</div>
+      </div>
+      <div class="toolbar">
+        <span id="chain-badge" class="badge ok">Audit Chain: Checking...</span>
+        <button id="scan-btn" onclick="triggerScan()">Scan Now</button>
+        <button class="secondary" onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast"></div>
+
+    <div id="hitl-banner" class="hitl-banner">
+      <strong>Human Intervention Required</strong>
+      <div id="hitl-items"></div>
+    </div>
+
+    <section class="grid">
+      <div class="card"><div class="kpi-label">Credentials</div><div id="kpi-total" class="kpi-val">-</div></div>
+      <div class="card"><div class="kpi-label">Compromised</div><div id="kpi-compromised" class="kpi-val">-</div></div>
+      <div class="card"><div class="kpi-label">Reused</div><div id="kpi-reused" class="kpi-val">-</div></div>
+      <div class="card"><div class="kpi-label">Weak / Stale</div><div id="kpi-weak" class="kpi-val">-</div></div>
+      <div class="card"><div class="kpi-label">Firewall Redactions</div><div id="kpi-redactions" class="kpi-val">-</div></div>
+    </section>
+
+    <section class="panel">
+      <h2 style="margin-top:0;font-size:1.05rem;">Vault Posture (Blind Metadata Only)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Handle</th>
+            <th>Site</th>
+            <th>Masked User</th>
+            <th>Pinned Domains</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="cred-rows"></tbody>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2 style="margin-top:0;font-size:1.05rem;">Tamper-Evident Audit Log</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Seq</th>
+            <th>Timestamp</th>
+            <th>Event</th>
+            <th>Handle</th>
+            <th>Details</th>
+          </tr>
+        </thead>
+        <tbody id="audit-rows"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <script>
+    const TOKEN = new URLSearchParams(window.location.search).get('token') || "__SENTINEL_TOKEN__";
+
+    async function api(path, options = {}) {
+      const headers = Object.assign({ 'X-Sentinel-Token': TOKEN }, options.headers || {});
+      if (options.body && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const res = await fetch(path, Object.assign({}, options, { headers }));
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`HTTP ${res.status}: ${text}`);
+      }
+      return res.json();
+    }
+
+    function setToast(msg) {
+      document.getElementById('toast').textContent = msg;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function loadStatus() {
+      const st = await api('/api/status');
+      document.getElementById('kpi-total').textContent = st.total_credentials;
+      document.getElementById('kpi-compromised').textContent = st.compromised_count;
+      document.getElementById('kpi-reused').textContent = st.reused_count;
+      document.getElementById('kpi-weak').textContent = st.weak_count;
+      document.getElementById('kpi-redactions').textContent = st.redaction_interceptions;
+      const badge = document.getElementById('chain-badge');
+      badge.textContent = st.audit_chain_valid ? 'Audit Chain: Verified' : 'Audit Chain: TAMPERED';
+      badge.className = 'badge ' + (st.audit_chain_valid ? 'ok' : 'danger');
+    }
+
+    async function loadCredentials() {
+      const creds = await api('/api/credentials');
+      const tbody = document.getElementById('cred-rows');
+      tbody.innerHTML = creds.map(c => {
+        const badges = [];
+        if (c.compromised) badges.push(`<span class="badge danger">Compromised (${c.breach_count || 'alert'})</span>`);
+        for (const iss of c.hygiene_issues || []) {
+          badges.push(`<span class="badge warn">${escapeHtml(iss)}</span>`);
+        }
+        if (!badges.length) badges.push('<span class="badge ok">Healthy</span>');
+        return `<tr>
+          <td><code>${escapeHtml(c.handle)}</code></td>
+          <td>${escapeHtml(c.site_name)}</td>
+          <td><code>${escapeHtml(c.username_masked)}</code></td>
+          <td>${escapeHtml((c.allowed_domains || []).join(', '))}</td>
+          <td>${badges.join(' ')}</td>
+          <td>
+            <button class="secondary" onclick="rotateCred('${escapeHtml(c.handle)}', true)">Dry-Run</button>
+            <button onclick="rotateCred('${escapeHtml(c.handle)}', false)">Rotate</button>
+          </td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="sub">No credentials stored yet.</td></tr>';
+    }
+
+    async function loadHitl() {
+      const items = await api('/api/hitl');
+      const banner = document.getElementById('hitl-banner');
+      const container = document.getElementById('hitl-items');
+      if (!items.length) {
+        banner.style.display = 'none';
+        container.innerHTML = '';
+        return;
+      }
+      banner.style.display = 'block';
+      container.innerHTML = items.map(p => `
+        <div class="hitl-row">
+          <span><code>${escapeHtml(p.handle)}</code> [${escapeHtml(p.reason)}]: ${escapeHtml(p.message)}</span>
+          <input type="text" id="otp-${escapeHtml(p.request_id)}" placeholder="Optional 2FA code" />
+          <button onclick="respondHitl('${escapeHtml(p.request_id)}', 'approve')">Approve / Resume</button>
+          <button class="danger" onclick="respondHitl('${escapeHtml(p.request_id)}', 'abort')">Abort</button>
+        </div>
+      `).join('');
+    }
+
+    async function loadAudit() {
+      const data = await api('/api/audit?limit=30');
+      const tbody = document.getElementById('audit-rows');
+      const rows = (data.entries || []).slice().reverse();
+      tbody.innerHTML = rows.map(e => `<tr>
+        <td>${escapeHtml(e.seq)}</td>
+        <td class="sub">${escapeHtml(e.timestamp)}</td>
+        <td><code>${escapeHtml(e.event_type)}</code></td>
+        <td>${e.handle ? `<code>${escapeHtml(e.handle)}</code>` : '-'}</td>
+        <td class="sub"><code>${escapeHtml(JSON.stringify(e.details || {}))}</code></td>
+      </tr>`).join('');
+    }
+
+    async function triggerScan() {
+      setToast('Running zero-knowledge HIBP & hygiene scan...');
+      try {
+        const rep = await api('/api/scan', { method: 'POST' });
+        setToast(`Scan finished: ${rep.findings.length} finding(s) across ${rep.total_credentials} credential(s).`);
+        await refreshAll();
+      } catch (err) {
+        setToast('Scan failed: ' + err.message);
+      }
+    }
+
+    async function rotateCred(handle, dryRun) {
+      setToast(`${dryRun ? 'Dry-run' : 'Rotation'} started for ${handle}...`);
+      try {
+        const res = await api(`/api/rotate/${encodeURIComponent(handle)}`, {
+          method: 'POST',
+          body: JSON.stringify({ dry_run: dryRun, verify_relogin: true }),
+        });
+        setToast(`${handle}: ${res.status} — ${res.message}`);
+        await refreshAll();
+      } catch (err) {
+        setToast('Rotation error: ' + err.message);
+      }
+    }
+
+    async function respondHitl(requestId, decision) {
+      const otpInput = document.getElementById(`otp-${requestId}`);
+      const otp = otpInput ? otpInput.value : '';
+      await api(`/api/hitl/${encodeURIComponent(requestId)}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, otp: otp || null }),
+      });
+      setToast(`HITL ${requestId} -> ${decision}`);
+      await refreshAll();
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadStatus(), loadCredentials(), loadHitl(), loadAudit()]);
+    }
+
+    refreshAll().catch(err => setToast('Dashboard error: ' + err.message));
+  </script>
+</body>
+</html>

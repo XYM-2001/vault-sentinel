@@ -1,0 +1,139 @@
+"""Background leak-monitoring daemon and systemd user service generator."""
+
+from __future__ import annotations
+
+import asyncio
+import pathlib
+from typing import Callable, Optional
+
+from .broker import SecretBroker
+from .detectors.email_alerts import (
+    GoogleAlertEmailParser,
+    LocalImapAlertSource,
+    match_alerts_to_vault,
+)
+from .detectors.hibp import HIBPKAnonymityDetector
+from .detectors.hygiene import PasswordHygieneAuditor
+from .models import LeakFinding, ScanReport
+
+
+class SentinelDaemon:
+    """Runs periodic zero-knowledge HIBP, hygiene, and alert scans."""
+
+    def __init__(
+        self,
+        broker: SecretBroker,
+        *,
+        hibp: Optional[HIBPKAnonymityDetector] = None,
+        hygiene: Optional[PasswordHygieneAuditor] = None,
+        alerts_dir: Optional[str | pathlib.Path] = None,
+        imap_source: Optional[LocalImapAlertSource] = None,
+        scan_interval_seconds: int = 3600,
+        hibp_enabled: bool = True,
+        on_findings: Optional[Callable[[ScanReport], None]] = None,
+    ) -> None:
+        self.broker = broker
+        self.hibp = hibp or HIBPKAnonymityDetector()
+        self.hygiene = hygiene or PasswordHygieneAuditor()
+        self.alerts_dir = pathlib.Path(alerts_dir) if alerts_dir else None
+        self.imap_source = imap_source
+        self.scan_interval_seconds = max(5, int(scan_interval_seconds))
+        self.hibp_enabled = hibp_enabled
+        self.on_findings = on_findings
+        self._stop_event = asyncio.Event()
+        self.last_report: Optional[ScanReport] = None
+
+    def run_once(self) -> ScanReport:
+        findings: list[LeakFinding] = []
+        alerts_processed = 0
+
+        if self.hibp_enabled:
+            findings.extend(self.hibp.scan_vault(self.broker.vault))
+
+        _, hygiene_findings = self.hygiene.audit_vault(self.broker.vault)
+        findings.extend(hygiene_findings)
+
+        email_alerts = []
+        if self.alerts_dir is not None and self.alerts_dir.exists():
+            parsed_dir = GoogleAlertEmailParser.scan_directory(self.alerts_dir)
+            email_alerts.extend(parsed_dir)
+        if self.imap_source is not None:
+            email_alerts.extend(self.imap_source.fetch_alert_findings())
+
+        if email_alerts:
+            alerts_processed = len(email_alerts)
+            findings.extend(match_alerts_to_vault(email_alerts, self.broker.vault))
+
+        views = self.broker.list_credentials()
+        compromised_count = sum(1 for v in views if v.compromised)
+        hygiene_flagged_count = sum(1 for v in views if v.hygiene_issues)
+
+        raw_report = ScanReport(
+            total_credentials=len(views),
+            compromised_count=compromised_count,
+            hygiene_flagged_count=hygiene_flagged_count,
+            alerts_processed=alerts_processed,
+            findings=findings,
+        )
+        sanitized_dict = self.broker.sanitize_for_llm(
+            raw_report.model_dump(),
+            context="daemon.scan_report",
+        )
+        report = ScanReport.model_validate(sanitized_dict)
+        self.last_report = report
+
+        self.broker.audit_log.log_event(
+            "daemon.scan_completed",
+            details={
+                "total_credentials": report.total_credentials,
+                "compromised_count": report.compromised_count,
+                "hygiene_flagged_count": report.hygiene_flagged_count,
+                "alerts_processed": report.alerts_processed,
+                "findings_count": len(report.findings),
+            },
+        )
+        if report.findings and self.on_findings is not None:
+            self.on_findings(report)
+        return report
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    async def start(self, *, max_cycles: Optional[int] = None) -> None:
+        self._stop_event.clear()
+        cycles = 0
+        while not self._stop_event.is_set():
+            await asyncio.to_thread(self.run_once)
+            cycles += 1
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=float(self.scan_interval_seconds),
+                )
+            except asyncio.TimeoutError:
+                continue
+
+
+def generate_systemd_unit(
+    *,
+    vault_path: str = "%h/.vault-sentinel/default.vault",
+    audit_log: str = "%h/.vault-sentinel/audit.jsonl",
+    passphrase_env: str = "VAULT_SENTINEL_PASSPHRASE",
+    interval_seconds: int = 3600,
+) -> str:
+    """Return a systemd --user unit template for background monitoring."""
+    return f"""[Unit]
+Description=Vault Sentinel Zero-Knowledge Leak Monitoring Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env vault-sentinel daemon --vault {vault_path} --audit-log {audit_log} --passphrase-env {passphrase_env} --interval {interval_seconds}
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+"""
