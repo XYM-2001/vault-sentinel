@@ -4,10 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import urllib.error
 import urllib.request
 from typing import Any, Optional
 
 from .base import LLMResponse, ToolCall
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if not isinstance(raw_args, str):
+        return {}
+    cleaned = raw_args.strip()
+    if not cleaned:
+        return {}
+    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    try:
+        parsed = json.loads(cleaned)
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 class OpenAICompatibleProvider:
@@ -94,8 +114,17 @@ class OpenAICompatibleProvider:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(
+                f"Local LLM HTTP {exc.code} at {self.base_url} (model={self.model})."
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(
+                f"Cannot reach local LLM at {self.base_url} (model={self.model}): {exc}"
+            ) from exc
 
     async def next_action(
         self,
@@ -117,8 +146,7 @@ class OpenAICompatibleProvider:
         tool_calls: list[ToolCall] = []
         for idx, tc in enumerate(message.get("tool_calls") or []):
             fn = tc.get("function") or {}
-            raw_args = fn.get("arguments") or "{}"
-            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            args = _parse_tool_arguments(fn.get("arguments"))
             tool_calls.append(
                 ToolCall(
                     id=str(tc.get("id") or f"call_{idx}"),

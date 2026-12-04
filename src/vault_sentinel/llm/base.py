@@ -18,6 +18,7 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     text: str = ""
     done: bool = False
+    thought_steps: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LLMProvider(Protocol):

@@ -144,6 +144,31 @@ class DeterministicRuleProvider:
                 ]
             )
 
+        if any(
+            err_phrase in notices
+            for err_phrase in (
+                "invalid credentials",
+                "incorrect password",
+                "current password incorrect",
+                "password mismatch",
+                "wrong password",
+                "invalid mfa code",
+            )
+        ):
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_id(),
+                        name="complete_rotation",
+                        arguments={
+                            "handle": handle,
+                            "success": False,
+                            "summary": "Target site rejected submitted credentials or form input.",
+                        },
+                    )
+                ]
+            )
+
         inputs = [inp for inp in page.get("inputs", []) if not inp.get("disabled")]
         pw_inputs = [inp for inp in inputs if inp.get("type") == "password"]
 
@@ -258,6 +283,49 @@ class DeterministicRuleProvider:
                 )
 
             submit_sel = _find_submit_selector(page, ("sign in", "log in", "login", "submit", "continue"))
+            if submit_sel:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id=self._next_id(),
+                            name="click",
+                            arguments={"selector": submit_sel, "handle": handle},
+                        )
+                    ]
+                )
+
+        # Two-step login step 1: identifier/username page before password input is rendered
+        has_security_nav = any(
+            any(w in f"{act.get('text', '')} {act.get('href', '')}".lower() for w in ("security", "password", "change-password", "settings"))
+            for act in page.get("actions", [])
+        )
+        step1_user = next(
+            (
+                inp
+                for inp in inputs
+                if (
+                    inp.get("type") == "email"
+                    or (
+                        inp.get("type") in ("text", "tel")
+                        and any(tok in _input_meta(inp) for tok in ("user", "email", "login", "account", "identifier"))
+                    )
+                )
+            ),
+            None,
+        )
+        if step1_user is not None and not has_security_nav:
+            sel = str(step1_user["selector"])
+            if not step1_user.get("has_value") and f"username:{sel}" not in filled_pairs:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id=self._next_id(),
+                            name="fill_secret",
+                            arguments={"selector": sel, "handle": handle, "slot": "username"},
+                        )
+                    ]
+                )
+            submit_sel = _find_submit_selector(page, ("next", "continue", "sign in", "log in", "login", "submit"))
             if submit_sel:
                 return LLMResponse(
                     tool_calls=[

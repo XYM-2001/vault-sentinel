@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from .broker import SecretBroker
+from .broker import DomainPinningError, SecretBroker
 from .browser.blind_browser import BlindBrowserSession, HitlHandler
 from .llm.base import LLMProvider
-from .models import PasswordPolicy, RotationResult
+from .models import PasswordPolicy, RotationProgressEvent, RotationResult
+from .redaction import SecretLeakDetectedError
 
 
 BLIND_SYSTEM_INSTRUCTION = """You are Vault Sentinel's blind browser automation planner.
@@ -119,6 +120,29 @@ class BlindRotationAgent:
         self.headless = headless
         self.hitl_handler = hitl_handler
 
+    def _emit(
+        self,
+        on_progress: Optional[Callable[[RotationProgressEvent], None]],
+        handle: str,
+        stage: str,
+        message: str,
+        *,
+        step: int = 0,
+        max_steps: int = 0,
+    ) -> None:
+        if on_progress is None:
+            return
+        safe_msg = str(self.broker.sanitize_for_llm(message, context="agent.progress"))
+        on_progress(
+            RotationProgressEvent(
+                handle=handle,
+                stage=stage,
+                step=step,
+                max_steps=max_steps,
+                message=safe_msg,
+            )
+        )
+
     async def _verify_relogin(
         self,
         browser: BlindBrowserSession,
@@ -131,11 +155,31 @@ class BlindRotationAgent:
             page_summary = await browser.navigate(login_url, handle, target_page=page)
             inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
             pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
-            user_inp = next((i for i in inputs if i.get("type") in ("email", "text")), None)
+            user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
+
+            # Support two-step login pages during re-login verification
+            if pw_inp is None and user_inp is not None:
+                await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
+                step1_submit = None
+                for act in page_summary.get("actions", []):
+                    txt = str(act.get("text", "")).lower()
+                    if act.get("type") == "submit" or (
+                        act.get("tag") == "button"
+                        and any(w in txt for w in ("next", "continue", "sign in", "log in", "submit"))
+                    ):
+                        step1_submit = act["selector"]
+                        break
+                if not step1_submit:
+                    return False
+                page_summary = await browser.click(step1_submit, handle=handle, target_page=page)
+                inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
+                pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
+                user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
+
             if pw_inp is None:
                 return False
 
-            if user_inp is not None:
+            if user_inp is not None and not user_inp.get("has_value"):
                 await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
             await browser.fill_secret(pw_inp["selector"], handle, "pending_password", target_page=page)
 
@@ -174,9 +218,11 @@ class BlindRotationAgent:
         dry_run: bool = False,
         verify_relogin: bool = True,
         verify_hibp: bool = False,
+        on_progress: Optional[Callable[[RotationProgressEvent], None]] = None,
     ) -> RotationResult:
         view = self.broker.get_credential_view(handle)
         target_url = view.login_url or (view.change_password_url or "")
+        self._emit(on_progress, handle, "preparing", f"Checking domain pinning and policy for {view.site_name}", max_steps=max_steps)
         self.broker.assert_url_allowed(handle, target_url)
         self.broker.prepare_rotation(handle, policy, verify_hibp=verify_hibp)
 
@@ -187,6 +233,7 @@ class BlindRotationAgent:
                 handle=handle,
                 details={"target_url": target_url},
             )
+            self._emit(on_progress, handle, "dry_run", "Dry-run validated domain pinning and candidate generation.", max_steps=max_steps)
             return RotationResult(
                 handle=handle,
                 status="dry_run",
@@ -202,6 +249,7 @@ class BlindRotationAgent:
                 headless=self.headless,
                 hitl_handler=self.hitl_handler,
             ) as browser:
+                self._emit(on_progress, handle, "navigating", f"Opening {view.site_name} in blind browser", max_steps=max_steps)
                 initial_page = await browser.navigate(target_url, handle)
                 messages: list[dict[str, Any]] = [
                     {
@@ -233,57 +281,101 @@ class BlindRotationAgent:
                     if not llm_resp.tool_calls:
                         break
 
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": self.broker.sanitize_for_llm(llm_resp.text, context="agent.llm_text"),
-                            "tool_calls": [
-                                {
-                                    "id": tc.id,
-                                    "name": tc.name,
-                                    "arguments": self.broker.sanitize_for_llm(tc.arguments),
-                                }
-                                for tc in llm_resp.tool_calls
-                            ],
-                        }
-                    )
+                    scrubbed_thoughts: list[dict[str, Any]] = []
+                    for ts in getattr(llm_resp, "thought_steps", []) or []:
+                        if isinstance(ts, dict):
+                            ts_copy = dict(ts)
+                            if "summary" in ts_copy:
+                                ts_copy["summary"] = self.broker.sanitize_for_llm(
+                                    ts_copy["summary"], context="agent.llm_thought"
+                                )
+                            scrubbed_thoughts.append(ts_copy)
+
+                    assistant_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": self.broker.sanitize_for_llm(llm_resp.text, context="agent.llm_text"),
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "name": tc.name,
+                                "arguments": self.broker.sanitize_for_llm(tc.arguments),
+                            }
+                            for tc in llm_resp.tool_calls
+                        ],
+                    }
+                    if scrubbed_thoughts:
+                        assistant_msg["thought_steps"] = scrubbed_thoughts
+                    messages.append(assistant_msg)
 
                     for tc in llm_resp.tool_calls:
                         steps_taken += 1
                         args = tc.arguments
-                        if tc.name == "navigate":
-                            res = await browser.navigate(str(args["url"]), str(args.get("handle") or handle))
-                        elif tc.name == "inspect_page":
-                            res = await browser.inspect_page()
-                        elif tc.name == "click":
-                            res = await browser.click(str(args["selector"]), handle=str(args.get("handle") or handle))
-                        elif tc.name == "fill_secret":
-                            res = await browser.fill_secret(
-                                str(args["selector"]),
-                                str(args.get("handle") or handle),
-                                args["slot"],
-                            )
-                        elif tc.name == "request_human_intervention":
-                            res = await browser.request_human_intervention(
-                                str(args.get("handle") or handle),
-                                args.get("reason", "manual_confirmation"),
-                                str(args.get("message", "Human verification required.")),
-                            )
-                            if res.get("status") == "aborted":
-                                self.broker.abort_rotation(handle, reason="hitl_aborted")
-                                return RotationResult(
-                                    handle=handle,
-                                    status="hitl_aborted",
-                                    steps_taken=steps_taken,
-                                    verified_relogin=False,
-                                    message="Rotation aborted during human intervention.",
+                        self._emit(
+                            on_progress,
+                            handle,
+                            "tool_call",
+                            f"Step {steps_taken}/{max_steps}: {tc.name}",
+                            step=steps_taken,
+                            max_steps=max_steps,
+                        )
+                        try:
+                            if tc.name == "navigate":
+                                res = await browser.navigate(str(args["url"]), str(args.get("handle") or handle))
+                            elif tc.name == "inspect_page":
+                                res = await browser.inspect_page()
+                            elif tc.name == "click":
+                                res = await browser.click(str(args["selector"]), handle=str(args.get("handle") or handle))
+                            elif tc.name == "fill_secret":
+                                res = await browser.fill_secret(
+                                    str(args["selector"]),
+                                    str(args.get("handle") or handle),
+                                    args["slot"],
                                 )
-                        elif tc.name == "complete_rotation":
-                            completed_success = bool(args.get("success", False))
-                            completed_summary = str(args.get("summary", ""))
-                            res = {"acknowledged": True, "success": completed_success}
-                        else:
-                            res = {"error": f"Unknown tool: {tc.name}"}
+                            elif tc.name == "request_human_intervention":
+                                self._emit(
+                                    on_progress,
+                                    handle,
+                                    "hitl_waiting",
+                                    str(args.get("message", "Waiting for human verification...")),
+                                    step=steps_taken,
+                                    max_steps=max_steps,
+                                )
+                                res = await browser.request_human_intervention(
+                                    str(args.get("handle") or handle),
+                                    args.get("reason", "manual_confirmation"),
+                                    str(args.get("message", "Human verification required.")),
+                                )
+                                if res.get("status") == "aborted":
+                                    self.broker.abort_rotation(handle, reason="hitl_aborted")
+                                    self._emit(
+                                        on_progress,
+                                        handle,
+                                        "aborted",
+                                        "Rotation aborted during human intervention.",
+                                        step=steps_taken,
+                                        max_steps=max_steps,
+                                    )
+                                    return RotationResult(
+                                        handle=handle,
+                                        status="hitl_aborted",
+                                        steps_taken=steps_taken,
+                                        verified_relogin=False,
+                                        message="Rotation aborted during human intervention.",
+                                    )
+                            elif tc.name == "complete_rotation":
+                                completed_success = bool(args.get("success", False))
+                                completed_summary = str(args.get("summary", ""))
+                                res = {"acknowledged": True, "success": completed_success}
+                            else:
+                                res = {"error": f"Unknown tool: {tc.name}"}
+                        except (DomainPinningError, SecretLeakDetectedError):
+                            raise
+                        except Exception as tool_exc:
+                            safe_tool_err = self.broker.sanitize_for_llm(
+                                f"{type(tool_exc).__name__}: {tool_exc}",
+                                context=f"tool_error:{tc.name}",
+                            )
+                            res = {"error": str(safe_tool_err)}
 
                         safe_res = self.broker.sanitize_for_llm(res, context=f"tool:{tc.name}")
                         messages.append(
@@ -304,9 +396,25 @@ class BlindRotationAgent:
                 if completed_success is True:
                     relogin_ok = True
                     if verify_relogin:
+                        self._emit(
+                            on_progress,
+                            handle,
+                            "verifying_relogin",
+                            "Verifying new password in a clean browser context",
+                            step=steps_taken,
+                            max_steps=max_steps,
+                        )
                         relogin_ok = await self._verify_relogin(browser, handle, view.login_url)
                     if relogin_ok:
                         self.broker.commit_rotation(handle)
+                        self._emit(
+                            on_progress,
+                            handle,
+                            "committed",
+                            completed_summary or "Password rotated and verified.",
+                            step=steps_taken,
+                            max_steps=max_steps,
+                        )
                         return RotationResult(
                             handle=handle,
                             status="rotated",
@@ -315,6 +423,14 @@ class BlindRotationAgent:
                             message=completed_summary or "Password rotated and verified.",
                         )
                     self.broker.abort_rotation(handle, reason="relogin_verification_failed")
+                    self._emit(
+                        on_progress,
+                        handle,
+                        "aborted",
+                        "Re-login verification failed; previous password preserved.",
+                        step=steps_taken,
+                        max_steps=max_steps,
+                    )
                     return RotationResult(
                         handle=handle,
                         status="aborted",
@@ -325,6 +441,14 @@ class BlindRotationAgent:
 
                 reason = "agent_reported_failure" if completed_success is False else "max_steps_exceeded"
                 self.broker.abort_rotation(handle, reason=reason)
+                self._emit(
+                    on_progress,
+                    handle,
+                    "aborted",
+                    completed_summary or f"Rotation aborted ({reason}).",
+                    step=steps_taken,
+                    max_steps=max_steps,
+                )
                 return RotationResult(
                     handle=handle,
                     status="aborted",
@@ -335,6 +459,14 @@ class BlindRotationAgent:
         except Exception as exc:
             self.broker.abort_rotation(handle, reason=type(exc).__name__)
             safe_err = self.broker.sanitize_for_llm(str(exc), context="agent.exception")
+            self._emit(
+                on_progress,
+                handle,
+                "failed",
+                f"Rotation failed: {safe_err}",
+                step=steps_taken,
+                max_steps=max_steps,
+            )
             return RotationResult(
                 handle=handle,
                 status="failed",

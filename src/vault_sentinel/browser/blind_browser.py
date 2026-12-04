@@ -22,14 +22,63 @@ _INSPECT_JS = """
     if (window.CSS && CSS.escape) return CSS.escape(val);
     return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
   };
-  const buildSelector = (el, idx) => {
-    if (el.id) return '#' + cssEscape(el.id);
+  const isUnique = (selector) => {
+    try {
+      return document.querySelectorAll(selector).length === 1;
+    } catch (e) {
+      return false;
+    }
+  };
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if ((el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    return el.getClientRects().length > 0;
+  };
+  const buildSelector = (el) => {
+    if (el.id) {
+      const idSel = '#' + cssEscape(el.id);
+      if (isUnique(idSel)) return idSel;
+    }
+    const testId = el.getAttribute('data-testid');
+    if (testId) {
+      const tidSel = `[data-testid="${testId.replace(/"/g, '\\\\"')}"]`;
+      if (isUnique(tidSel)) return tidSel;
+    }
     const tag = el.tagName.toLowerCase();
     const name = el.getAttribute('name');
-    if (name) return `${tag}[name="${name.replace(/"/g, '\\\\"')}"]`;
+    if (name) {
+      const nameSel = `${tag}[name="${name.replace(/"/g, '\\\\"')}"]`;
+      if (isUnique(nameSel)) return nameSel;
+    }
     const type = el.getAttribute('type');
-    if (type) return `${tag}[type="${type.replace(/"/g, '\\\\"')}"]`;
-    return `${tag}:nth-of-type(${idx + 1})`;
+    if (type) {
+      const typeSel = `${tag}[type="${type.replace(/"/g, '\\\\"')}"]`;
+      if (isUnique(typeSel)) return typeSel;
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+      if (cur.id && isUnique('#' + cssEscape(cur.id))) {
+        parts.unshift('#' + cssEscape(cur.id));
+        break;
+      }
+      const cTag = cur.tagName.toLowerCase();
+      let nth = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName.toLowerCase() === cTag) nth++;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(`${cTag}:nth-of-type(${nth})`);
+      const candidate = parts.join(' > ');
+      if (isUnique(candidate)) return candidate;
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
   };
   const labelFor = (el) => {
     if (el.id) {
@@ -41,35 +90,46 @@ _INSPECT_JS = """
     return clean(el.getAttribute('aria-label') || '');
   };
 
-  const inputs = Array.from(document.querySelectorAll('input, textarea, select')).map((el, idx) => {
-    const type = (el.getAttribute('type') || el.tagName).toLowerCase();
-    return {
-      selector: buildSelector(el, idx),
-      tag: el.tagName.toLowerCase(),
-      type: type,
-      name: el.getAttribute('name') || '',
-      id: el.id || '',
-      label: labelFor(el).slice(0, 80),
-      placeholder: (el.getAttribute('placeholder') || '').slice(0, 80),
-      autocomplete: el.getAttribute('autocomplete') || '',
-      has_value: Boolean(el.value && el.value.length > 0),
-      disabled: Boolean(el.disabled),
-    };
-  });
+  const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
+    .filter(isVisible)
+    .map((el) => {
+      const type = (el.getAttribute('type') || el.tagName).toLowerCase();
+      return {
+        selector: buildSelector(el),
+        tag: el.tagName.toLowerCase(),
+        type: type,
+        name: el.getAttribute('name') || '',
+        id: el.id || '',
+        label: labelFor(el).slice(0, 80),
+        placeholder: (el.getAttribute('placeholder') || '').slice(0, 80),
+        autocomplete: el.getAttribute('autocomplete') || '',
+        has_value: Boolean(el.value && el.value.length > 0),
+        disabled: Boolean(el.disabled),
+      };
+    });
 
-  const actions = Array.from(
-    document.querySelectorAll('button, input[type="submit"], input[type="button"], a[href]')
-  ).slice(0, 30).map((el, idx) => ({
-    selector: buildSelector(el, idx),
+  const controlEls = Array.from(
+    document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
+  ).filter(isVisible).slice(0, 25);
+  const linkEls = Array.from(document.querySelectorAll('a[href]'))
+    .filter(isVisible)
+    .slice(0, 25);
+
+  const actions = [...controlEls, ...linkEls].map((el) => ({
+    selector: buildSelector(el),
     tag: el.tagName.toLowerCase(),
     type: (el.getAttribute('type') || '').toLowerCase(),
-    text: clean(el.innerText || el.value || '').slice(0, 80),
+    text: clean(el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 80),
     href: el.tagName.toLowerCase() === 'a' ? (el.getAttribute('href') || '').slice(0, 120) : '',
   }));
 
   const notices = Array.from(
     document.querySelectorAll('h1, h2, h3, [role="alert"], .alert, .error, .success, .status, .notice, p')
-  ).map((el) => clean(el.innerText)).filter((t) => t.length > 0).slice(0, 20).map((t) => t.slice(0, 180));
+  ).filter(isVisible)
+    .map((el) => clean(el.innerText))
+    .filter((t) => t.length > 0)
+    .slice(0, 20)
+    .map((t) => t.slice(0, 180));
 
   const captchaDetected = Boolean(
     document.querySelector(
@@ -210,7 +270,10 @@ class BlindBrowserSession:
     ) -> dict[str, Any]:
         pg = target_page or self.page
         await pg.locator(selector).first.click(timeout=5000)
-        await pg.wait_for_load_state("domcontentloaded")
+        try:
+            await pg.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
         await pg.wait_for_timeout(150)
         if handle is not None:
             self.broker.assert_url_allowed(handle, pg.url)
@@ -298,11 +361,15 @@ class BlindBrowserSession:
                     for act in summary.get("actions", []):
                         if act.get("type") == "submit" or "verify" in act.get("text", "").lower() or "submit" in act.get("text", "").lower():
                             await self.page.locator(act["selector"]).first.click(timeout=5000)
-                            await self.page.wait_for_load_state("domcontentloaded")
+                            try:
+                                await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
+                            except Exception:
+                                pass
                             await self.page.wait_for_timeout(150)
                             break
                     break
 
+        self.broker.assert_url_allowed(handle, self.page.url)
         self.broker.audit_log.log_event(
             "agent.hitl_resumed",
             handle=handle,
