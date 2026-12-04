@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vault-sentinel"
+version = "0.1.0"
+description = "Zero-knowledge AI password protection agent with blind LLM orchestration, Argon2id/AES-256-GCM vault, k-anonymity leak detection, and automated password rotation"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=44.0",
+    "pydantic>=2.8",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "playwright>=1.50",
+    "click>=8.1",
+]
+
+[project.optional-dependencies]
+gemini = [
+    "google-genai>=3.5.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+vault-sentinel = "vault_sentinel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vault_sentinel = ["dashboard/static/*.html"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

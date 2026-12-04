@@ -1,0 +1,37 @@
+# Encrypted vaults, exports, alerts, and secret artifacts
+*.vault
+*.kdbx
+*.eml
+*.mbox
+*.csv
+.env
+.env.*
+*.key
+*.pem
+*.sqlite
+*.sqlite3
+*.db
+audit*.jsonl
+.vault-sentinel/
+browser_profiles/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+.coverage
+htmlcov/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
