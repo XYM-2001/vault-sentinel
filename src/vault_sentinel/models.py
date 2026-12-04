@@ -126,6 +126,16 @@ class ScanReport(BaseModel):
     hygiene_flagged_count: int
     alerts_processed: int = 0
     findings: list[LeakFinding] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class RotationProgressEvent(BaseModel):
+    handle: str
+    stage: str
+    step: int = 0
+    max_steps: int = 0
+    message: str
+    timestamp: str = Field(default_factory=utc_now_iso)
 
 
 class RotationResult(BaseModel):
@@ -145,3 +155,28 @@ class HitlPrompt(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
     status: Literal["pending", "approved", "aborted"] = "pending"
     response_note: Optional[str] = None
+
+
+def compute_vault_health_score(views: list[BlindCredentialView]) -> int:
+    """Compute an aggregate 0-100 posture score from blind credential views."""
+    if not views:
+        return 100
+    total = len(views)
+    total_penalty = 0.0
+    for view in views:
+        entry_penalty = 0.0
+        if view.compromised:
+            entry_penalty += 55.0
+        issues = set(view.hygiene_issues or [])
+        if "reused_password" in issues:
+            entry_penalty += 22.0
+        if "short_password" in issues or "predictable_pattern" in issues:
+            entry_penalty += 18.0
+        if "low_complexity" in issues or "low_entropy" in issues:
+            entry_penalty += 14.0
+        if "stale_password" in issues:
+            entry_penalty += 10.0
+        total_penalty += min(100.0, entry_penalty)
+    avg_penalty = total_penalty / total
+    score = round(100.0 - avg_penalty)
+    return max(0, min(100, int(score)))

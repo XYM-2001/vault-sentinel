@@ -33,7 +33,7 @@ vault-sentinel = "vault_sentinel.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-vault_sentinel = ["dashboard/static/*.html"]
+vault_sentinel = ["dashboard/static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

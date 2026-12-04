@@ -206,6 +206,7 @@ class KeePassXCAdapter(VaultBackend):
         compromised: Optional[bool] = None,
         breach_count: Optional[int] = None,
         alert_source: Optional[str] = None,
+        remove_alert_source: Optional[str] = None,
         hygiene_issues: Optional[list[str]] = None,
         scanned_at: Optional[str] = None,
     ) -> BlindCredentialView:
@@ -214,6 +215,10 @@ class KeePassXCAdapter(VaultBackend):
             meta["compromised"] = compromised
         if breach_count is not None:
             meta["breach_count"] = breach_count
+        if remove_alert_source:
+            meta["alert_sources"] = [
+                s for s in meta.get("alert_sources", []) if s != remove_alert_source
+            ]
         if alert_source:
             sources = list(meta.get("alert_sources", []))
             if alert_source not in sources:
@@ -395,6 +400,7 @@ class BitwardenAdapter(VaultBackend):
         compromised: Optional[bool] = None,
         breach_count: Optional[int] = None,
         alert_source: Optional[str] = None,
+        remove_alert_source: Optional[str] = None,
         hygiene_issues: Optional[list[str]] = None,
         scanned_at: Optional[str] = None,
     ) -> BlindCredentialView:
@@ -403,6 +409,10 @@ class BitwardenAdapter(VaultBackend):
             meta["compromised"] = compromised
         if breach_count is not None:
             meta["breach_count"] = breach_count
+        if remove_alert_source:
+            meta["alert_sources"] = [
+                s for s in meta.get("alert_sources", []) if s != remove_alert_source
+            ]
         if alert_source:
             sources = list(meta.get("alert_sources", []))
             if alert_source not in sources:

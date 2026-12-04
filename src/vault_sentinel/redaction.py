@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import threading
 import urllib.parse
@@ -54,19 +55,38 @@ class RedactionFirewall:
     def _rebuild_variants_locked(self) -> None:
         variants: set[str] = set()
         for s in self._secrets:
+            raw_b = s.encode("utf-8")
+            b64_std = base64.b64encode(raw_b).decode("ascii")
+            b64_url = base64.urlsafe_b64encode(raw_b).decode("ascii")
             candidates = [
                 s,
                 urllib.parse.quote(s, safe=""),
                 urllib.parse.quote_plus(s),
-                base64.b64encode(s.encode("utf-8")).decode("ascii"),
-                base64.b64encode(s.encode("utf-8")).decode("ascii").rstrip("="),
-                base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii"),
+                b64_std,
+                b64_std.rstrip("="),
+                b64_url,
+                b64_url.rstrip("="),
                 json.dumps(s)[1:-1],
+                html.escape(s, quote=True),
+                html.escape(s, quote=False),
             ]
             for cand in candidates:
                 if cand and len(cand) >= 4:
                     variants.add(cand)
         self._variants = sorted(variants, key=len, reverse=True)
+
+    @staticmethod
+    def _scrub_with_variants(text: str, variants: list[str]) -> tuple[str, int]:
+        if not text or not variants:
+            return text, 0
+        count = 0
+        out = text
+        for variant in variants:
+            if variant in out:
+                occurrences = out.count(variant)
+                out = out.replace(variant, REDACTED_TOKEN)
+                count += occurrences
+        return out, count
 
     def scrub_text(
         self,
@@ -81,13 +101,7 @@ class RedactionFirewall:
             variants = list(self._variants)
             cb = self._on_redaction
 
-        count = 0
-        out = text
-        for variant in variants:
-            if variant in out:
-                occurrences = out.count(variant)
-                out = out.replace(variant, REDACTED_TOKEN)
-                count += occurrences
+        out, count = self._scrub_with_variants(text, variants)
 
         if count > 0:
             with self._lock:
@@ -103,24 +117,26 @@ class RedactionFirewall:
         context: str = "object",
         emit_callback: bool = True,
     ) -> Any:
-        sanitized, count = self._scrub_obj_recursive(obj)
+        with self._lock:
+            variants = list(self._variants)
+            cb = self._on_redaction
+        sanitized, count = self._scrub_obj_recursive(obj, variants)
         if count > 0:
             with self._lock:
                 self.total_interceptions += count
-                cb = self._on_redaction
             if emit_callback and cb is not None:
                 cb(count, context)
         return sanitized
 
-    def _scrub_obj_recursive(self, obj: Any) -> tuple[Any, int]:
+    def _scrub_obj_recursive(self, obj: Any, variants: list[str]) -> tuple[Any, int]:
         if isinstance(obj, str):
-            return self.scrub_text(obj, emit_callback=False)
+            return self._scrub_with_variants(obj, variants)
         if isinstance(obj, dict):
             total = 0
             new_dict: dict[Any, Any] = {}
             for k, v in obj.items():
-                sk, ck = self._scrub_obj_recursive(k)
-                sv, cv = self._scrub_obj_recursive(v)
+                sk, ck = self._scrub_obj_recursive(k, variants)
+                sv, cv = self._scrub_obj_recursive(v, variants)
                 total += ck + cv
                 new_dict[sk] = sv
             return new_dict, total
@@ -128,7 +144,7 @@ class RedactionFirewall:
             total = 0
             new_list = []
             for item in obj:
-                si, ci = self._scrub_obj_recursive(item)
+                si, ci = self._scrub_obj_recursive(item, variants)
                 total += ci
                 new_list.append(si)
             return new_list, total
@@ -136,12 +152,20 @@ class RedactionFirewall:
             total = 0
             new_items = []
             for item in obj:
-                si, ci = self._scrub_obj_recursive(item)
+                si, ci = self._scrub_obj_recursive(item, variants)
                 total += ci
                 new_items.append(si)
             return tuple(new_items), total
+        if isinstance(obj, set):
+            total = 0
+            new_set = set()
+            for item in obj:
+                si, ci = self._scrub_obj_recursive(item, variants)
+                total += ci
+                new_set.add(si)
+            return new_set, total
         if hasattr(obj, "model_dump") and callable(obj.model_dump):
-            return self._scrub_obj_recursive(obj.model_dump())
+            return self._scrub_obj_recursive(obj.model_dump(), variants)
         return obj, 0
 
     def assert_no_secrets(self, payload: Any) -> None:

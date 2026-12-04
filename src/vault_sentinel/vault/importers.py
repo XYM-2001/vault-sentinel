@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
 import pathlib
 from typing import Optional
@@ -40,17 +41,42 @@ def secure_shred_file(path: pathlib.Path) -> None:
     path.unlink()
 
 
+def _normalize_import_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    if not url:
+        return ""
+    lowered = url.lower()
+    if lowered.startswith(("android://", "chrome://", "about:", "javascript:", "data:")):
+        return ""
+    if "://" not in url:
+        if lowered.startswith(("localhost", "127.0.0.1")):
+            url = f"http://{url}"
+        elif "." in url.split("/", 1)[0]:
+            url = f"https://{url}"
+        else:
+            return ""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    return url
+
+
+def _pick_col(norm_map: dict[str, str], *candidates: str) -> Optional[str]:
+    for cand in candidates:
+        if cand in norm_map:
+            return norm_map[cand]
+    return None
+
+
 class ChromeCSVImporter:
-    """Imports Google Password Manager / Chrome exported CSVs directly into a VaultBackend."""
+    """Imports Google Password Manager / Chrome / Bitwarden / Firefox CSVs into a VaultBackend."""
 
     @staticmethod
-    def import_csv(
-        csv_path: str | pathlib.Path,
+    def import_csv_text(
+        csv_text: str,
         vault: VaultBackend,
-        *,
-        shred_source: bool = False,
     ) -> ImportSummary:
-        src = pathlib.Path(csv_path)
+        cleaned_text = csv_text.lstrip("\ufeff")
         existing_keys: set[tuple[str, str]] = set()
         for entry in vault.iter_trusted_entries():
             for domain in entry.allowed_domains or derive_domains_from_urls(entry.login_url):
@@ -60,25 +86,30 @@ class ChromeCSVImporter:
         skipped_duplicates = 0
         skipped_invalid = 0
 
-        with open(src, "r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.DictReader(fh)
-            if not reader.fieldnames:
-                raise ValueError("CSV file is empty or missing headers.")
-            norm_map = {col.strip().lower(): col for col in reader.fieldnames}
+        reader = csv.DictReader(io.StringIO(cleaned_text))
+        if not reader.fieldnames:
+            raise ValueError("CSV file is empty or missing headers.")
+        norm_map = {col.strip().lower(): col for col in reader.fieldnames if col}
 
+        url_col = _pick_col(norm_map, "url", "login_uri", "website", "origin", "hostname")
+        user_col = _pick_col(norm_map, "username", "login_username", "user")
+        pass_col = _pick_col(norm_map, "password", "login_password")
+        name_col = _pick_col(norm_map, "name", "title", "site")
+        note_col = _pick_col(norm_map, "note", "notes", "extra")
+
+        if not url_col or not pass_col:
+            raise ValueError("CSV must contain URL and password columns.")
+
+        with vault.batch_write():
             for row in reader:
-                url_col = norm_map.get("url")
-                user_col = norm_map.get("username")
-                pass_col = norm_map.get("password")
-                name_col = norm_map.get("name") or norm_map.get("title")
-                note_col = norm_map.get("note") or norm_map.get("notes")
+                raw_url = (row.get(url_col, "") or "").strip()
+                username = (row.get(user_col, "") if user_col else "") or ""
+                username = username.strip()
+                password = (row.get(pass_col, "") or "")
+                site_name = ((row.get(name_col, "") if name_col else "") or "").strip()
+                notes: Optional[str] = ((row.get(note_col, "") if note_col else "") or "").strip()
 
-                login_url = (row.get(url_col, "") if url_col else "").strip()
-                username = (row.get(user_col, "") if user_col else "").strip()
-                password = (row.get(pass_col, "") if pass_col else "")
-                site_name = (row.get(name_col, "") if name_col else "").strip()
-                notes: Optional[str] = (row.get(note_col, "") if note_col else "").strip()
-
+                login_url = _normalize_import_url(raw_url)
                 if not login_url or not password:
                     skipped_invalid += 1
                     continue
@@ -112,15 +143,26 @@ class ChromeCSVImporter:
                 )
                 imported.append(view)
 
-        shredded = False
-        if shred_source:
-            secure_shred_file(src)
-            shredded = True
-
         return ImportSummary(
             imported_count=len(imported),
             skipped_duplicates=skipped_duplicates,
             skipped_invalid=skipped_invalid,
-            shredded_source=shredded,
+            shredded_source=False,
             blind_views=imported,
         )
+
+    @classmethod
+    def import_csv(
+        cls,
+        csv_path: str | pathlib.Path,
+        vault: VaultBackend,
+        *,
+        shred_source: bool = False,
+    ) -> ImportSummary:
+        src = pathlib.Path(csv_path)
+        csv_text = src.read_text(encoding="utf-8-sig")
+        summary = cls.import_csv_text(csv_text, vault)
+        if shred_source:
+            secure_shred_file(src)
+            summary.shredded_source = True
+        return summary

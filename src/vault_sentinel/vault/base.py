@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Iterator, Optional
+from contextlib import nullcontext
+from typing import ContextManager, Iterator, Optional
 from urllib.parse import urlparse
 
 from ..models import BlindCredentialView, VaultEntry
@@ -37,6 +38,10 @@ def derive_domains_from_urls(*urls: str | None) -> list[str]:
 class VaultBackend(ABC):
     """Abstract vault interface enforcing the blind-LLM credential boundary."""
 
+    def batch_write(self) -> ContextManager[None]:
+        """Defer persistence until the outermost batch completes, when supported."""
+        return nullcontext()
+
     @abstractmethod
     def list_blind_views(self) -> list[BlindCredentialView]:
         """Return safe metadata projections (never plaintext secrets)."""
@@ -58,6 +63,25 @@ class VaultBackend(ABC):
         notes_redacted: str = "",
     ) -> BlindCredentialView:
         """Store a new credential and return only its blind view."""
+
+    def update_entry(
+        self,
+        handle: str,
+        *,
+        site_name: Optional[str] = None,
+        login_url: Optional[str] = None,
+        change_password_url: Optional[str] = None,
+        allowed_domains: Optional[list[str]] = None,
+        notes_redacted: Optional[str] = None,
+    ) -> BlindCredentialView:
+        """Update non-secret metadata for an existing credential."""
+        del handle, site_name, login_url, change_password_url, allowed_domains, notes_redacted
+        raise NotImplementedError("Backend does not support updating entry metadata.")
+
+    def delete_entry(self, handle: str) -> BlindCredentialView:
+        """Delete an entry from the vault and return its final blind view."""
+        del handle
+        raise NotImplementedError("Backend does not support deleting entries.")
 
     @abstractmethod
     def get_trusted_entry(self, handle: str) -> VaultEntry:
@@ -87,6 +111,7 @@ class VaultBackend(ABC):
         compromised: Optional[bool] = None,
         breach_count: Optional[int] = None,
         alert_source: Optional[str] = None,
+        remove_alert_source: Optional[str] = None,
         hygiene_issues: Optional[list[str]] = None,
         scanned_at: Optional[str] = None,
     ) -> BlindCredentialView:
