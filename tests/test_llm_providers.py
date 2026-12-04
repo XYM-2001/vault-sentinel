@@ -253,3 +253,58 @@ class LLMProvidersTests(unittest.IsolatedAsyncioTestCase):
         r_err = await det.next_action("sys", err_msg, [])
         self.assertEqual(r_err.tool_calls[0].name, "complete_rotation")
         self.assertFalse(r_err.tool_calls[0].arguments["success"])
+
+    async def test_hybrid_provider_escalation_and_policy_parser(self) -> None:
+        from vault_sentinel.llm import HybridLLMProvider, LLMResponse, ToolCall
+        from vault_sentinel.models import PasswordPolicy
+        from vault_sentinel.policy import is_password_policy_rejection, parse_site_password_policy
+
+        # Adaptive policy parser extracts max length and symbol restrictions cleanly
+        self.assertTrue(
+            is_password_policy_rejection(["Password must be at most 16 characters and no special characters"])
+        )
+        self.assertFalse(is_password_policy_rejection(["Current password incorrect"]))
+        adapted = parse_site_password_policy(
+            ["Password must be at most 16 characters and no special characters"],
+            current=PasswordPolicy(length=24, include_symbols=True),
+        )
+        self.assertIsNotNone(adapted)
+        assert adapted is not None
+        self.assertEqual(adapted.length, 16)
+        self.assertFalse(adapted.include_symbols)
+
+        # HybridLLMProvider escalates to LLM when deterministic would give up
+        class _EscalationSpy:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def next_action(self, system_instruction, messages, tools):
+                self.calls += 1
+                return LLMResponse(
+                    tool_calls=[ToolCall(id="llm_1", name="scroll", arguments={"direction": "down", "handle": "cred_x"})]
+                )
+
+        spy = _EscalationSpy()
+        hybrid = HybridLLMProvider(llm_provider=spy, mode="fast_deterministic")
+        # Already probed well-known and no inputs/links -> deterministic gives up -> hybrid escalates!
+        unfamiliar_msgs = [
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "credential": {"handle": "cred_x"},
+                        "initial_page": {"url": "https://app.example.test/custom", "notices": [], "inputs": [], "actions": []},
+                    }
+                ),
+            },
+            {
+                "role": "tool",
+                "call_id": "det_1",
+                "name": "probe_well_known_change_password",
+                "content": json.dumps({"url": "https://app.example.test/custom", "notices": [], "inputs": [], "actions": []}),
+            },
+        ]
+        resp = await hybrid.next_action("sys", unfamiliar_msgs, [])
+        self.assertEqual(spy.calls, 1)
+        self.assertEqual(hybrid.escalations, 1)
+        self.assertEqual(resp.tool_calls[0].name, "scroll")

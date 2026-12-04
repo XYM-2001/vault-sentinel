@@ -716,3 +716,107 @@ class DashboardDaemonAndCliTests(unittest.TestCase):
                 server.should_exit = True
                 thread.join(timeout=3.0)
 
+    def test_remediation_api_and_cli_plan_auto_rotate(self) -> None:
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "rem.vault"
+            apath = pathlib.Path(tmp) / "rem_audit.jsonl"
+            env = {
+                **os.environ,
+                "VS_REM_MASTER": "RemMaster!2026",
+                "VS_REM_PW": "short1",
+                "VAULT_SENTINEL_FAST_KDF": "1",
+            }
+            self.assertEqual(
+                runner.invoke(
+                    cli_main,
+                    ["init", "--vault", str(vpath), "--audit-log", str(apath), "--passphrase-env", "VS_REM_MASTER"],
+                    env=env,
+                ).exit_code,
+                0,
+            )
+            self.assertEqual(
+                runner.invoke(
+                    cli_main,
+                    [
+                        "add",
+                        "--vault", str(vpath),
+                        "--audit-log", str(apath),
+                        "--passphrase-env", "VS_REM_MASTER",
+                        "--site", "WeakPortal",
+                        "--login-url", "https://weak.example.test/login",
+                        "--username", "weak@example.com",
+                        "--password-env", "VS_REM_PW",
+                    ],
+                    env=env,
+                ).exit_code,
+                0,
+            )
+            self.assertEqual(
+                runner.invoke(
+                    cli_main,
+                    ["scan", "--vault", str(vpath), "--audit-log", str(apath), "--passphrase-env", "VS_REM_MASTER", "--no-hibp"],
+                    env=env,
+                ).exit_code,
+                0,
+            )
+
+            r_plan = runner.invoke(
+                cli_main,
+                ["plan", "--vault", str(vpath), "--audit-log", str(apath), "--passphrase-env", "VS_REM_MASTER", "--min-severity", "medium", "--json-out"],
+                env=env,
+            )
+            self.assertEqual(r_plan.exit_code, 0, msg=r_plan.output)
+            plan_json = json.loads(r_plan.output)
+            self.assertEqual(plan_json["actionable_count"], 1)
+            self.assertEqual(plan_json["items"][0]["site_name"], "WeakPortal")
+
+            r_auto = runner.invoke(
+                cli_main,
+                ["auto-rotate", "--vault", str(vpath), "--audit-log", str(apath), "--passphrase-env", "VS_REM_MASTER", "--min-severity", "medium", "--dry-run", "--json-out"],
+                env=env,
+            )
+            self.assertEqual(r_auto.exit_code, 0, msg=r_auto.output)
+            auto_json = json.loads(r_auto.output)
+            self.assertEqual(auto_json["dry_run"], 1)
+            self.assertNotIn("short1", r_auto.output)
+
+            # Verify dashboard remediation endpoints too
+            fw = RedactionFirewall()
+            audit = TamperEvidentAuditLog(apath, firewall=fw)
+            vault = LocalEncryptedVault.open(vpath, "RemMaster!2026", firewall=fw)
+            broker = SecretBroker(vault, fw, audit)
+            daemon = SentinelDaemon(broker, hibp_enabled=False)
+            app = create_dashboard_app(broker, daemon, auth_token="rem-token-123")
+            port = _free_port()
+            server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            headers = {"X-Sentinel-Token": "rem-token-123"}
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"{base}/", timeout=0.5) as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                _, dash_plan = _http_json(f"{base}/api/remediation/plan?min_severity=medium", headers=headers)
+                self.assertEqual(dash_plan["actionable_count"], 1)
+
+                _, dash_run = _http_json(
+                    f"{base}/api/remediation/run",
+                    method="POST",
+                    headers=headers,
+                    body={"min_severity": "medium", "dry_run": True},
+                )
+                self.assertEqual(dash_run["dry_run"], 1)
+                self.assertNotIn("short1", json.dumps([dash_plan, dash_run]))
+            finally:
+                server.should_exit = True
+                thread.join(timeout=3.0)
+                vault.lock()
+

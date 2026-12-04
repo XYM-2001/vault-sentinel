@@ -45,16 +45,38 @@ class MockTargetServer:
         parent = self
 
         @app.get("/login", response_class=HTMLResponse)
-        async def login_page(mfa: int = 0, echo_bug: int = 0, two_step: int = 0, error: str = "") -> str:
+        async def login_page(
+            mfa: int = 0,
+            echo_bug: int = 0,
+            two_step: int = 0,
+            strict_policy: int = 0,
+            overlay: int = 0,
+            well_known: int = 0,
+            iframe_change: int = 0,
+            error: str = "",
+        ) -> str:
             err_html = f'<div role="alert" class="error">{error}</div>' if error else ""
+            qs = (
+                f"mfa={mfa}&echo_bug={echo_bug}&strict_policy={strict_policy}"
+                f"&overlay={overlay}&well_known={well_known}&iframe_change={iframe_change}"
+            )
+            overlay_html = (
+                """<div role="dialog" class="cookie-banner" id="cookie-banner" style="position:fixed;inset:0;background:rgba(0,0,0,0.8);color:#fff;padding:24px;z-index:99;">
+                  <p>We use essential cookies.</p>
+                  <button type="button" id="accept-cookies" onclick="document.getElementById('cookie-banner').style.display='none'">Accept All</button>
+                </div>"""
+                if overlay == 1
+                else ""
+            )
             if two_step == 1:
                 return f"""<!DOCTYPE html>
 <html>
 <head><title>Example Portal — Step 1 Sign In</title></head>
 <body>
+  {overlay_html}
   <h1>Sign In</h1>
   {err_html}
-  <form method="post" action="/login/step1?mfa={mfa}&echo_bug={echo_bug}">
+  <form method="post" action="/login/step1?{qs}">
     <label for="username">Email</label>
     <input id="username" name="username" type="email" autocomplete="username" required />
     <button id="next-submit" type="submit">Next</button>
@@ -65,9 +87,10 @@ class MockTargetServer:
 <html>
 <head><title>Example Portal — Sign In</title></head>
 <body>
+  {overlay_html}
   <h1>Sign In</h1>
   {err_html}
-  <form method="post" action="/login?mfa={mfa}&echo_bug={echo_bug}">
+  <form method="post" action="/login?{qs}">
     <label for="username">Email</label>
     <input id="username" name="username" type="email" autocomplete="username" required />
     <label for="password">Password</label>
@@ -82,26 +105,43 @@ class MockTargetServer:
             username: str = Form(...),
             mfa: int = 0,
             echo_bug: int = 0,
+            strict_policy: int = 0,
+            overlay: int = 0,
+            well_known: int = 0,
+            iframe_change: int = 0,
         ) -> Response:
             token = secrets.token_hex(12)
             parent.step1_users[token] = username
-            resp = RedirectResponse(
-                url=f"/login/step2?mfa={mfa}&echo_bug={echo_bug}",
-                status_code=303,
+            qs = (
+                f"mfa={mfa}&echo_bug={echo_bug}&strict_policy={strict_policy}"
+                f"&overlay={overlay}&well_known={well_known}&iframe_change={iframe_change}"
             )
+            resp = RedirectResponse(url=f"/login/step2?{qs}", status_code=303)
             resp.set_cookie("mock_step1", token, httponly=True)
             return resp
 
         @app.get("/login/step2", response_class=HTMLResponse)
-        async def login_step2(mfa: int = 0, echo_bug: int = 0, error: str = "") -> str:
+        async def login_step2(
+            mfa: int = 0,
+            echo_bug: int = 0,
+            strict_policy: int = 0,
+            overlay: int = 0,
+            well_known: int = 0,
+            iframe_change: int = 0,
+            error: str = "",
+        ) -> str:
             err_html = f'<div role="alert" class="error">{error}</div>' if error else ""
+            qs = (
+                f"mfa={mfa}&echo_bug={echo_bug}&two_step=1&strict_policy={strict_policy}"
+                f"&overlay={overlay}&well_known={well_known}&iframe_change={iframe_change}"
+            )
             return f"""<!DOCTYPE html>
 <html>
 <head><title>Example Portal — Enter Password</title></head>
 <body>
   <h1>Enter Password</h1>
   {err_html}
-  <form method="post" action="/login?mfa={mfa}&echo_bug={echo_bug}&two_step=1">
+  <form method="post" action="/login?{qs}">
     <label for="password">Password</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required />
     <button id="login-submit" type="submit">Sign In</button>
@@ -117,30 +157,100 @@ class MockTargetServer:
             mfa: int = 0,
             echo_bug: int = 0,
             two_step: int = 0,
+            strict_policy: int = 0,
+            overlay: int = 0,
+            well_known: int = 0,
+            iframe_change: int = 0,
         ) -> Response:
             resolved_user = username
             if resolved_user is None and two_step == 1:
                 step1_tok = request.cookies.get("mock_step1", "")
                 resolved_user = parent.step1_users.get(step1_tok)
-            if resolved_user != parent.username or password != parent.current_password:
-                return RedirectResponse(
-                    url=f"/login?mfa={mfa}&echo_bug={echo_bug}&two_step={two_step}&error=Invalid+credentials",
-                    status_code=303,
-                )
-            sid = secrets.token_hex(16)
-            parent.sessions[sid] = {"mfa_verified": (mfa == 0)}
-            resp = RedirectResponse(
-                url=f"/settings/security?mfa={mfa}&echo_bug={echo_bug}",
-                status_code=303,
+            qs = (
+                f"mfa={mfa}&echo_bug={echo_bug}&two_step={two_step}&strict_policy={strict_policy}"
+                f"&overlay={overlay}&well_known={well_known}&iframe_change={iframe_change}"
             )
+            if resolved_user != parent.username or password != parent.current_password:
+                return RedirectResponse(url=f"/login?{qs}&error=Invalid+credentials", status_code=303)
+            sid = secrets.token_hex(16)
+            parent.sessions[sid] = {
+                "mfa_verified": (mfa == 0),
+                "strict_policy": (strict_policy == 1),
+                "iframe_change": (iframe_change == 1),
+            }
+            dest = "/home" if well_known == 1 else f"/settings/security?mfa={mfa}&echo_bug={echo_bug}&strict_policy={strict_policy}&iframe_change={iframe_change}"
+            resp = RedirectResponse(url=dest, status_code=303)
             resp.set_cookie("mock_session", sid, httponly=True)
             return resp
+
+        @app.get("/home", response_class=HTMLResponse)
+        async def home_page(request: Request) -> Response:
+            sid = request.cookies.get("mock_session", "")
+            if sid not in parent.sessions:
+                return RedirectResponse(url="/login", status_code=303)
+            return HTMLResponse(
+                """<!DOCTYPE html>
+<html>
+<head><title>Example Portal — Home</title></head>
+<body>
+  <h1>Welcome Back</h1>
+  <p>Your account overview is ready.</p>
+</body>
+</html>"""
+            )
+
+        @app.get("/.well-known/change-password")
+        async def well_known_change_password(request: Request) -> Response:
+            sid = request.cookies.get("mock_session", "")
+            sess = parent.sessions.get(sid) or {}
+            sp = 1 if sess.get("strict_policy") else 0
+            ifr = 1 if sess.get("iframe_change") else 0
+            return RedirectResponse(url=f"/settings/security?strict_policy={sp}&iframe_change={ifr}", status_code=303)
+
+        @app.get("/settings/security-frame", response_class=HTMLResponse)
+        async def security_frame(
+            request: Request,
+            strict_policy: int = 0,
+            updated: int = 0,
+            error: str = "",
+        ) -> Response:
+            sid = request.cookies.get("mock_session", "")
+            if sid not in parent.sessions:
+                return HTMLResponse("<h1>Unauthorized</h1>", status_code=401)
+            ok_html = (
+                '<div role="alert" class="success">Your password has been updated successfully.</div>'
+                if updated == 1
+                else ""
+            )
+            err_html = f'<div role="alert" class="error">{error}</div>' if error else ""
+            return HTMLResponse(
+                f"""<!DOCTYPE html>
+<html>
+<head><title>Embedded Password Form</title></head>
+<body>
+  <h2>Change Password</h2>
+  {ok_html}
+  {err_html}
+  <form method="post" action="/settings/security?strict_policy={strict_policy}&iframe_change=1">
+    <label for="iframe-current">Current Password</label>
+    <input id="iframe-current" name="current_password" type="password" autocomplete="current-password" required />
+    <label for="iframe-new">New Password</label>
+    <input id="iframe-new" name="new_password" type="password" autocomplete="new-password" required />
+    <label for="iframe-confirm">Confirm New Password</label>
+    <input id="iframe-confirm" name="confirm_password" type="password" autocomplete="new-password" required />
+    <button id="iframe-submit" type="submit">Update Password</button>
+  </form>
+</body>
+</html>"""
+            )
 
         @app.get("/settings/security", response_class=HTMLResponse)
         async def security_page(
             request: Request,
             mfa: int = 0,
             echo_bug: int = 0,
+            strict_policy: int = 0,
+            iframe_change: int = 0,
             updated: int = 0,
             error: str = "",
         ) -> Response:
@@ -167,6 +277,18 @@ class MockTargetServer:
 </html>"""
                 )
 
+            if iframe_change == 1 and updated == 0:
+                return HTMLResponse(
+                    f"""<!DOCTYPE html>
+<html>
+<head><title>Security Settings — Embedded</title></head>
+<body>
+  <h1>Security Settings</h1>
+  <iframe id="pw-frame" src="/settings/security-frame?strict_policy={strict_policy}&error={error}" width="600" height="400"></iframe>
+</body>
+</html>"""
+                )
+
             echo_html = (
                 f'<div class="notice">Debug echo leak test: {parent.current_password}</div>'
                 if echo_bug == 1
@@ -187,7 +309,7 @@ class MockTargetServer:
   {ok_html}
   {err_html}
   {echo_html}
-  <form method="post" action="/settings/security?echo_bug={echo_bug}">
+  <form method="post" action="/settings/security?echo_bug={echo_bug}&strict_policy={strict_policy}">
     <label for="current-password">Current Password</label>
     <input id="current-password" name="current_password" type="password" autocomplete="current-password" required />
     <label for="new-password">New Password</label>
@@ -225,6 +347,8 @@ class MockTargetServer:
             new_password: str = Form(...),
             confirm_password: str = Form(...),
             echo_bug: int = 0,
+            strict_policy: int = 0,
+            iframe_change: int = 0,
         ) -> Response:
             sid = request.cookies.get("mock_session", "")
             sess = parent.sessions.get(sid)
@@ -232,17 +356,32 @@ class MockTargetServer:
                 return RedirectResponse(url="/login", status_code=303)
             if current_password != parent.current_password:
                 return RedirectResponse(
-                    url=f"/settings/security?echo_bug={echo_bug}&error=Current+password+incorrect",
+                    url=f"/settings/security?echo_bug={echo_bug}&strict_policy={strict_policy}&error=Current+password+incorrect",
                     status_code=303,
                 )
             if new_password != confirm_password or len(new_password) < 8:
                 return RedirectResponse(
-                    url=f"/settings/security?echo_bug={echo_bug}&error=Password+mismatch",
+                    url=f"/settings/security?echo_bug={echo_bug}&strict_policy={strict_policy}&error=Password+mismatch",
                     status_code=303,
                 )
+            if strict_policy == 1:
+                disallowed = set("[]{}?()-_=+")
+                if len(new_password) > 16 or any(ch in disallowed for ch in new_password):
+                    return RedirectResponse(
+                        url=(
+                            f"/settings/security?echo_bug={echo_bug}&strict_policy=1"
+                            "&error=Password+must+be+at+most+16+characters+and+cannot+contain+brackets+or+unsupported+characters"
+                        ),
+                        status_code=303,
+                    )
             parent.current_password = new_password
+            if iframe_change == 1:
+                return RedirectResponse(
+                    url=f"/settings/security-frame?strict_policy={strict_policy}&updated=1",
+                    status_code=303,
+                )
             return RedirectResponse(
-                url=f"/settings/security?echo_bug={echo_bug}&updated=1",
+                url=f"/settings/security?echo_bug={echo_bug}&strict_policy={strict_policy}&updated=1",
                 status_code=303,
             )
 
