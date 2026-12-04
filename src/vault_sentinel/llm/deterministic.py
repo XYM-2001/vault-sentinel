@@ -147,9 +147,10 @@ class DeterministicRuleProvider:
         inputs = [inp for inp in page.get("inputs", []) if not inp.get("disabled")]
         pw_inputs = [inp for inp in inputs if inp.get("type") == "password"]
 
-        is_change_form = len(pw_inputs) >= 2 or any(
-            any(tok in _input_meta(inp) for tok in ("new", "confirm", "current", "old"))
-            for inp in pw_inputs
+        has_user_input = any(inp.get("type") in ("email", "text", "tel") for inp in inputs)
+        is_change_form = len(pw_inputs) >= 2 or (
+            not has_user_input
+            and any(any(tok in _input_meta(inp) for tok in ("new", "confirm")) for inp in pw_inputs)
         )
 
         if is_change_form and pw_inputs:
