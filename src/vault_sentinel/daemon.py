@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import imaplib
 import pathlib
 from typing import Callable, Optional
+import urllib.error
 
 from .broker import SecretBroker
 from .detectors.email_alerts import (
@@ -45,10 +47,22 @@ class SentinelDaemon:
 
     def run_once(self) -> ScanReport:
         findings: list[LeakFinding] = []
+        warnings: list[str] = []
         alerts_processed = 0
 
         if self.hibp_enabled:
-            findings.extend(self.hibp.scan_vault(self.broker.vault))
+            try:
+                findings.extend(self.hibp.scan_vault(self.broker.vault))
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                safe_msg = self.broker.sanitize_for_llm(
+                    f"HIBP k-anonymity lookup skipped ({type(exc).__name__}: {exc})",
+                    context="daemon.hibp_warning",
+                )
+                warnings.append(str(safe_msg))
+                self.broker.audit_log.log_event(
+                    "daemon.scan_warning",
+                    details={"source": "hibp", "warning": str(safe_msg)},
+                )
 
         _, hygiene_findings = self.hygiene.audit_vault(self.broker.vault)
         findings.extend(hygiene_findings)
@@ -58,7 +72,18 @@ class SentinelDaemon:
             parsed_dir = GoogleAlertEmailParser.scan_directory(self.alerts_dir)
             email_alerts.extend(parsed_dir)
         if self.imap_source is not None:
-            email_alerts.extend(self.imap_source.fetch_alert_findings())
+            try:
+                email_alerts.extend(self.imap_source.fetch_alert_findings())
+            except (imaplib.IMAP4.error, OSError, TimeoutError) as exc:
+                safe_msg = self.broker.sanitize_for_llm(
+                    f"IMAP alert fetch failed ({type(exc).__name__}: {exc})",
+                    context="daemon.imap_warning",
+                )
+                warnings.append(str(safe_msg))
+                self.broker.audit_log.log_event(
+                    "daemon.scan_warning",
+                    details={"source": "imap", "warning": str(safe_msg)},
+                )
 
         if email_alerts:
             alerts_processed = len(email_alerts)
@@ -74,6 +99,7 @@ class SentinelDaemon:
             hygiene_flagged_count=hygiene_flagged_count,
             alerts_processed=alerts_processed,
             findings=findings,
+            warnings=warnings,
         )
         sanitized_dict = self.broker.sanitize_for_llm(
             raw_report.model_dump(),
@@ -90,6 +116,7 @@ class SentinelDaemon:
                 "hygiene_flagged_count": report.hygiene_flagged_count,
                 "alerts_processed": report.alerts_processed,
                 "findings_count": len(report.findings),
+                "warnings_count": len(report.warnings),
             },
         )
         if report.findings and self.on_findings is not None:

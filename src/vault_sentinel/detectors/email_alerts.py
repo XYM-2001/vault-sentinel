@@ -91,13 +91,49 @@ def _is_ignored_domain(domain: str) -> bool:
     return False
 
 
+_COMMON_PUBLIC_SUFFIXES = {
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "com.au",
+    "co.jp",
+    "com.br",
+    "co.nz",
+}
+
+
 def _domain_matches(candidate: str, allowed_domains: list[str]) -> bool:
     c = candidate.lower().strip(".")
+    if not c:
+        return False
     for allowed in allowed_domains:
         a = allowed.lower().strip(".")
-        if c == a or c.endswith("." + a):
+        if not a:
+            continue
+        if c == a:
             return True
+        shorter, longer = (a, c) if len(a) <= len(c) else (c, a)
+        if len(shorter.split(".")) >= 2 and shorter not in _COMMON_PUBLIC_SUFFIXES:
+            if longer.endswith("." + shorter):
+                return True
     return False
+
+
+def _extract_part_text(part: email.message.Message) -> str:
+    try:
+        payload = part.get_content()
+        if isinstance(payload, str):
+            return payload
+    except (LookupError, ValueError, KeyError, UnicodeDecodeError):
+        pass
+    raw_bytes = part.get_payload(decode=True)
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            return bytes(raw_bytes).decode(charset, errors="replace")
+        except LookupError:
+            return bytes(raw_bytes).decode("utf-8", errors="replace")
+    return ""
 
 
 class GoogleAlertEmailParser:
@@ -122,20 +158,20 @@ class GoogleAlertEmailParser:
             for part in msg.walk():
                 ctype = part.get_content_type()
                 if ctype == "text/plain":
-                    payload = part.get_content()
-                    if isinstance(payload, str):
-                        text_chunks.append(payload)
+                    txt = _extract_part_text(part)
+                    if txt:
+                        text_chunks.append(txt)
                 elif ctype == "text/html":
-                    payload = part.get_content()
-                    if isinstance(payload, str):
-                        text_chunks.append(_strip_html(payload))
+                    txt = _extract_part_text(part)
+                    if txt:
+                        text_chunks.append(_strip_html(txt))
         else:
-            payload = msg.get_content()
-            if isinstance(payload, str):
+            txt = _extract_part_text(msg)
+            if txt:
                 if msg.get_content_type() == "text/html":
-                    text_chunks.append(_strip_html(payload))
+                    text_chunks.append(_strip_html(txt))
                 else:
-                    text_chunks.append(payload)
+                    text_chunks.append(txt)
 
         combined_body = "\n".join(text_chunks)
         haystack_lower = f"{subject}\n{combined_body}".lower()
@@ -266,41 +302,45 @@ def match_alerts_to_vault(
     if not alert_findings:
         return []
     now = utc_now_iso()
+    entries = list(vault.iter_trusted_entries())
     matched_findings: list[LeakFinding] = []
     seen_handles: set[str] = set()
 
-    for alert in alert_findings:
-        if not alert.affected_domains:
-            continue
-        for entry in vault.iter_trusted_entries():
-            domains = entry.allowed_domains or [
-                (urlparse(entry.login_url).hostname or "").lower()
-            ]
-            hit_domains = [
-                d for d in alert.affected_domains if _domain_matches(d, [dom for dom in domains if dom])
-            ]
-            if not hit_domains:
+    with vault.batch_write():
+        for alert in alert_findings:
+            if not alert.affected_domains:
                 continue
-            source_tag = f"email_alert:{alert.alert_type}"
-            vault.update_scan_status(
-                entry.handle,
-                compromised=True,
-                alert_source=source_tag,
-                scanned_at=now,
-            )
-            if entry.handle not in seen_handles:
-                seen_handles.add(entry.handle)
-                matched_findings.append(
-                    LeakFinding(
-                        handle=entry.handle,
-                        site_name=entry.site_name,
-                        source="email_alert",
-                        severity="critical",
-                        summary=(
-                            f"Alert {alert.alert_id_hash} ({alert.alert_type}) matched domains: "
-                            + ", ".join(hit_domains)
-                        ),
-                        issues=["breach_alerted"],
-                    )
+            for entry in entries:
+                domains = entry.allowed_domains or [
+                    (urlparse(entry.login_url).hostname or "").lower()
+                ]
+                hit_domains = [
+                    d
+                    for d in alert.affected_domains
+                    if _domain_matches(d, [dom for dom in domains if dom])
+                ]
+                if not hit_domains:
+                    continue
+                source_tag = f"email_alert:{alert.alert_type}"
+                vault.update_scan_status(
+                    entry.handle,
+                    compromised=True,
+                    alert_source=source_tag,
+                    scanned_at=now,
                 )
+                if entry.handle not in seen_handles:
+                    seen_handles.add(entry.handle)
+                    matched_findings.append(
+                        LeakFinding(
+                            handle=entry.handle,
+                            site_name=entry.site_name,
+                            source="email_alert",
+                            severity="critical",
+                            summary=(
+                                f"Alert {alert.alert_id_hash} ({alert.alert_type}) matched domains: "
+                                + ", ".join(hit_domains)
+                            ),
+                            issues=["breach_alerted"],
+                        )
+                    )
     return matched_findings

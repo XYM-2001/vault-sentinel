@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import time
+import urllib.error
 import urllib.request
 from typing import Callable, Optional
 
@@ -26,8 +29,28 @@ def default_hibp_fetcher(prefix: str, timeout: float = 10.0) -> str:
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code in (429, 500, 502, 503, 504)
+            if not retryable or attempt == max_attempts - 1:
+                raise
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            delay = 0.4 * (2**attempt)
+            if retry_after:
+                try:
+                    delay = min(3.0, max(0.1, float(retry_after)))
+                except ValueError:
+                    pass
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(0.4 * (2**attempt))
+    raise RuntimeError("Unreachable HIBP retry exit.")
 
 
 class HIBPKAnonymityDetector:
@@ -78,33 +101,54 @@ class HIBPKAnonymityDetector:
         findings: list[LeakFinding] = []
         prefix_cache: dict[str, str] = {}
         now = utc_now_iso()
+        entries = list(vault.iter_trusted_entries())
 
-        for entry in vault.iter_trusted_entries():
-            count = self.is_password_pwned(entry.current_password, _prefix_cache=prefix_cache)
-            if count > 0:
-                vault.update_scan_status(
-                    entry.handle,
-                    compromised=True,
-                    breach_count=count,
-                    alert_source="hibp_k_anonymity",
-                    scanned_at=now,
-                )
-                findings.append(
-                    LeakFinding(
-                        handle=entry.handle,
-                        site_name=entry.site_name,
-                        source="hibp",
-                        severity="critical" if count >= 10 else "high",
-                        summary=f"Password hash suffix matched HIBP breach corpus ({count} exposures).",
+        unique_prefixes: list[str] = []
+        seen_prefixes: set[str] = set()
+        for entry in entries:
+            if not entry.current_password:
+                continue
+            prefix = hashlib.sha1(entry.current_password.encode("utf-8")).hexdigest().upper()[:5]
+            if prefix not in seen_prefixes:
+                seen_prefixes.add(prefix)
+                unique_prefixes.append(prefix)
+
+        if len(unique_prefixes) > 1:
+            workers = min(6, len(unique_prefixes))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                bodies = list(pool.map(self._fetcher, unique_prefixes))
+            for prefix, body in zip(unique_prefixes, bodies):
+                prefix_cache[prefix] = body
+
+        with vault.batch_write():
+            for entry in entries:
+                count = self.is_password_pwned(entry.current_password, _prefix_cache=prefix_cache)
+                if count > 0:
+                    vault.update_scan_status(
+                        entry.handle,
+                        compromised=True,
                         breach_count=count,
-                        issues=["pwned_password"],
+                        alert_source="hibp_k_anonymity",
+                        scanned_at=now,
                     )
-                )
-            else:
-                vault.update_scan_status(
-                    entry.handle,
-                    compromised=bool(entry.alert_sources and "hibp_k_anonymity" not in entry.alert_sources and entry.compromised),
-                    breach_count=0,
-                    scanned_at=now,
-                )
+                    findings.append(
+                        LeakFinding(
+                            handle=entry.handle,
+                            site_name=entry.site_name,
+                            source="hibp",
+                            severity="critical" if count >= 10 else "high",
+                            summary=f"Password hash suffix matched HIBP breach corpus ({count} exposures).",
+                            breach_count=count,
+                            issues=["pwned_password"],
+                        )
+                    )
+                else:
+                    other_sources = [s for s in entry.alert_sources if s != "hibp_k_anonymity"]
+                    vault.update_scan_status(
+                        entry.handle,
+                        compromised=bool(other_sources and entry.compromised),
+                        breach_count=0,
+                        remove_alert_source="hibp_k_anonymity",
+                        scanned_at=now,
+                    )
         return findings
