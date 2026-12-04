@@ -26,6 +26,7 @@ class MockTargetServer:
         self.username = username
         self.current_password = initial_password
         self.sessions: dict[str, dict[str, bool]] = {}
+        self.step1_users: dict[str, str] = {}
         self.mfa_code = "654321"
         self.port = self._free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -44,8 +45,22 @@ class MockTargetServer:
         parent = self
 
         @app.get("/login", response_class=HTMLResponse)
-        async def login_page(mfa: int = 0, echo_bug: int = 0, error: str = "") -> str:
+        async def login_page(mfa: int = 0, echo_bug: int = 0, two_step: int = 0, error: str = "") -> str:
             err_html = f'<div role="alert" class="error">{error}</div>' if error else ""
+            if two_step == 1:
+                return f"""<!DOCTYPE html>
+<html>
+<head><title>Example Portal — Step 1 Sign In</title></head>
+<body>
+  <h1>Sign In</h1>
+  {err_html}
+  <form method="post" action="/login/step1?mfa={mfa}&echo_bug={echo_bug}">
+    <label for="username">Email</label>
+    <input id="username" name="username" type="email" autocomplete="username" required />
+    <button id="next-submit" type="submit">Next</button>
+  </form>
+</body>
+</html>"""
             return f"""<!DOCTYPE html>
 <html>
 <head><title>Example Portal — Sign In</title></head>
@@ -62,16 +77,54 @@ class MockTargetServer:
 </body>
 </html>"""
 
-        @app.post("/login")
-        async def login_submit(
+        @app.post("/login/step1")
+        async def login_step1(
             username: str = Form(...),
-            password: str = Form(...),
             mfa: int = 0,
             echo_bug: int = 0,
         ) -> Response:
-            if username != parent.username or password != parent.current_password:
+            token = secrets.token_hex(12)
+            parent.step1_users[token] = username
+            resp = RedirectResponse(
+                url=f"/login/step2?mfa={mfa}&echo_bug={echo_bug}",
+                status_code=303,
+            )
+            resp.set_cookie("mock_step1", token, httponly=True)
+            return resp
+
+        @app.get("/login/step2", response_class=HTMLResponse)
+        async def login_step2(mfa: int = 0, echo_bug: int = 0, error: str = "") -> str:
+            err_html = f'<div role="alert" class="error">{error}</div>' if error else ""
+            return f"""<!DOCTYPE html>
+<html>
+<head><title>Example Portal — Enter Password</title></head>
+<body>
+  <h1>Enter Password</h1>
+  {err_html}
+  <form method="post" action="/login?mfa={mfa}&echo_bug={echo_bug}&two_step=1">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required />
+    <button id="login-submit" type="submit">Sign In</button>
+  </form>
+</body>
+</html>"""
+
+        @app.post("/login")
+        async def login_submit(
+            request: Request,
+            username: Optional[str] = Form(default=None),
+            password: str = Form(...),
+            mfa: int = 0,
+            echo_bug: int = 0,
+            two_step: int = 0,
+        ) -> Response:
+            resolved_user = username
+            if resolved_user is None and two_step == 1:
+                step1_tok = request.cookies.get("mock_step1", "")
+                resolved_user = parent.step1_users.get(step1_tok)
+            if resolved_user != parent.username or password != parent.current_password:
                 return RedirectResponse(
-                    url=f"/login?mfa={mfa}&echo_bug={echo_bug}&error=Invalid+credentials",
+                    url=f"/login?mfa={mfa}&echo_bug={echo_bug}&two_step={two_step}&error=Invalid+credentials",
                     status_code=303,
                 )
             sid = secrets.token_hex(16)

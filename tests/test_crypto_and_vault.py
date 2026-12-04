@@ -201,3 +201,91 @@ class CryptoAndVaultTests(unittest.TestCase):
             self.assertNotIn("bw-session-secret", " ".join(cmd))
             self.assertNotIn("PortalNew!66", " ".join(cmd))
             self.assertEqual((env or {}).get("BW_SESSION"), "bw-session-secret")
+
+    def test_update_delete_rekey_batch_write_and_concurrency(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "crud.vault"
+            fw = RedactionFirewall()
+            vault = LocalEncryptedVault.create(
+                vpath,
+                "OldMaster!2026",
+                kdf_params=FAST_TEST_KDF,
+                firewall=fw,
+            )
+
+            write_calls = 0
+            orig_write = vault._write_atomic_unlocked
+
+            def counting_write() -> None:
+                nonlocal write_calls
+                write_calls += 1
+                orig_write()
+
+            vault._write_atomic_unlocked = counting_write  # type: ignore[method-assign]
+
+            handles: list[str] = []
+            with vault.batch_write():
+                for idx in range(5):
+                    v = vault.add_entry(
+                        site_name=f"Site{idx}",
+                        login_url=f"https://s{idx}.example.test/login",
+                        username=f"user{idx}@example.com",
+                        password=f"BatchSecret!{idx}xyz",
+                    )
+                    handles.append(v.handle)
+            self.assertEqual(write_calls, 1)
+
+            # Update metadata and verify domain recomputation + change_password_url clearing
+            updated = vault.update_entry(
+                handles[0],
+                site_name="RenamedSite",
+                login_url="https://moved.example.org/signin",
+                change_password_url="https://account.example.org/pw",
+            )
+            self.assertEqual(updated.site_name, "RenamedSite")
+            self.assertEqual(updated.allowed_domains, ["moved.example.org", "account.example.org"])
+
+            cleared = vault.update_entry(handles[0], change_password_url=None)
+            self.assertIsNone(cleared.change_password_url)
+
+            # Concurrent status updates under RLock
+            def mark_status(h: str) -> None:
+                vault.update_scan_status(h, hygiene_issues=["stale_password"])
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(mark_status, handles))
+            for h in handles:
+                self.assertEqual(vault.get_blind_view(h).hygiene_issues, ["stale_password"])
+
+            # Delete removes entry and reconciles deleted secret out of firewall
+            vault.delete_entry(handles[-1])
+            self.assertEqual(len(vault.list_blind_views()), 4)
+            scrubbed_deleted, cnt = fw.scrub_text("BatchSecret!4xyz")
+            self.assertEqual(cnt, 0)
+            self.assertEqual(scrubbed_deleted, "BatchSecret!4xyz")
+
+            # Rekey changes master passphrase and rejects old passphrase
+            vault.change_master_passphrase("NewMaster!2027")
+            vault.lock()
+            with self.assertRaises(VaultAuthError):
+                LocalEncryptedVault.open(vpath, "OldMaster!2026")
+            reopened = LocalEncryptedVault.open(vpath, "NewMaster!2027")
+            self.assertEqual(reopened.get_blind_view(handles[0]).site_name, "RenamedSite")
+            reopened.lock()
+
+    def test_import_csv_text_supports_aliases_and_scheme_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "alias.vault"
+            vault = LocalEncryptedVault.create(vpath, "Master!Alias1", kdf_params=FAST_TEST_KDF)
+            bw_csv = (
+                "\ufeffname,login_uri,login_username,login_password,notes\n"
+                "Portal,portal.example.test/auth,alice@example.com,PortalPass!987,work\n"
+                "Mobile,android://com.example.app,alice@example.com,AppPass!111,\n"
+            )
+            summary = ChromeCSVImporter.import_csv_text(bw_csv, vault)
+            self.assertEqual(summary.imported_count, 1)
+            self.assertEqual(summary.skipped_invalid, 1)
+            self.assertEqual(summary.blind_views[0].login_url, "https://portal.example.test/auth")
+            self.assertEqual(summary.blind_views[0].allowed_domains, ["portal.example.test"])

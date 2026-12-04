@@ -22,6 +22,7 @@ class RedactionAndAuditTests(unittest.TestCase):
 
         url_enc = urllib.parse.quote(secret, safe="")
         b64_enc = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+        b64_url_unpadded = base64.urlsafe_b64encode(secret.encode("utf-8")).decode("ascii").rstrip("=")
 
         payload = {
             "raw": f"leaked={secret}",
@@ -29,13 +30,25 @@ class RedactionAndAuditTests(unittest.TestCase):
                 {"url": f"https://example.com/?p={url_enc}"},
                 {"b64": f"token:{b64_enc}"},
             ],
+            "set_vals": {f"u:{b64_url_unpadded}"},
         }
         scrubbed = fw.scrub_obj(payload, context="unit_test")
         self.assertEqual(scrubbed["raw"], f"leaked={REDACTED_TOKEN}")
         self.assertEqual(scrubbed["nested"][0]["url"], f"https://example.com/?p={REDACTED_TOKEN}")
         self.assertEqual(scrubbed["nested"][1]["b64"], f"token:{REDACTED_TOKEN}")
-        self.assertGreaterEqual(fw.total_interceptions, 3)
-        self.assertEqual(len(events), 1)
+        self.assertEqual(scrubbed["set_vals"], {f"u:{REDACTED_TOKEN}"})
+        self.assertEqual(fw.total_interceptions, 4)
+        self.assertEqual(events, [(4, "unit_test")])
+
+        # HTML-escaped secrets (e.g. from scraped HTML) are also scrubbed
+        html_secret = 'Sec"ret&<Pass>!9'
+        fw.register(html_secret)
+        html_scrubbed, html_count = fw.scrub_text(
+            '<div>Sec&quot;ret&amp;&lt;Pass&gt;!9</div>',
+            context="html_test",
+        )
+        self.assertEqual(html_scrubbed, f"<div>{REDACTED_TOKEN}</div>")
+        self.assertEqual(html_count, 1)
 
         fw.assert_no_secrets(scrubbed)
         with self.assertRaises(SecretLeakDetectedError):

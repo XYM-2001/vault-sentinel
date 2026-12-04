@@ -158,3 +158,90 @@ class DetectorsTests(unittest.TestCase):
             view = vault.get_blind_view(h_shop)
             self.assertTrue(view.compromised)
             self.assertIn("email_alert:google_password_alert", view.alert_sources)
+
+    def test_hibp_preserves_other_alert_sources_when_clean_and_clears_hibp_tag(self) -> None:
+        detector = HIBPKAnonymityDetector(fetcher=lambda _prefix: "")
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = LocalEncryptedVault.create(
+                pathlib.Path(tmp) / "preserve.vault",
+                "VaultPass!123",
+                kdf_params=FAST_TEST_KDF,
+            )
+            h = vault.add_entry(
+                site_name="AlertedSite",
+                login_url="https://login.shop.example.test/auth",
+                username="u@example.com",
+                password="UniqueCleanPassword!2026#X",
+            ).handle
+            vault.update_scan_status(h, compromised=True, alert_source="hibp_k_anonymity")
+            vault.update_scan_status(h, compromised=True, alert_source="email_alert:google_password_alert")
+
+            findings = detector.scan_vault(vault)
+            self.assertEqual(findings, [])
+            view = vault.get_blind_view(h)
+            self.assertTrue(view.compromised)
+            self.assertEqual(view.alert_sources, ["email_alert:google_password_alert"])
+
+    def test_hygiene_predictable_pattern_and_bidirectional_alert_domain_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = LocalEncryptedVault.create(
+                pathlib.Path(tmp) / "patterns.vault",
+                "VaultPass!123",
+                kdf_params=FAST_TEST_KDF,
+            )
+            h = vault.add_entry(
+                site_name="SubdomainPortal",
+                login_url="https://login.shop.example.test/signin",
+                username="u@example.com",
+                password="Qwerty12345!@#Extra",
+            ).handle
+
+            auditor = PasswordHygieneAuditor()
+            issues_map, findings = auditor.audit_vault(vault)
+            self.assertIn("predictable_pattern", issues_map[h])
+            self.assertNotIn("Qwerty12345", findings[0].summary)
+
+            google_sender = "no-reply@" + "accounts.google.com"
+            raw_eml = (
+                f"From: Security <{google_sender}>\r\n"
+                "Subject: Security alert: password found in a data breach\r\n"
+                "Message-ID: <apex-match@example.test>\r\n\r\n"
+                "Your password for https://shop.example.test was exposed.\r\n"
+            ).encode("utf-8")
+            alert = GoogleAlertEmailParser.parse_eml_bytes(raw_eml)
+            assert alert is not None
+            matched = match_alerts_to_vault([alert], vault)
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0].handle, h)
+
+    def test_daemon_survives_hibp_network_error_with_warning(self) -> None:
+        import urllib.error
+        from vault_sentinel.audit import TamperEvidentAuditLog
+        from vault_sentinel.broker import SecretBroker
+        from vault_sentinel.daemon import SentinelDaemon
+        from vault_sentinel.redaction import RedactionFirewall
+
+        def failing_fetcher(_prefix: str) -> str:
+            raise urllib.error.URLError("offline test")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = RedactionFirewall()
+            audit = TamperEvidentAuditLog(pathlib.Path(tmp) / "audit.jsonl", firewall=fw)
+            vault = LocalEncryptedVault.create(
+                pathlib.Path(tmp) / "offline.vault",
+                "VaultPass!123",
+                kdf_params=FAST_TEST_KDF,
+                firewall=fw,
+            )
+            vault.add_entry(
+                site_name="WeakOffline",
+                login_url="https://offline.example.test/login",
+                username="u@example.com",
+                password="short",
+            )
+            broker = SecretBroker(vault, fw, audit)
+            daemon = SentinelDaemon(broker, hibp=HIBPKAnonymityDetector(fetcher=failing_fetcher))
+            report = daemon.run_once()
+            self.assertEqual(len(report.warnings), 1)
+            self.assertIn("HIBP", report.warnings[0])
+            self.assertEqual(report.hygiene_flagged_count, 1)

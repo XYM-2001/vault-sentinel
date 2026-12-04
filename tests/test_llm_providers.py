@@ -175,3 +175,81 @@ class LLMProvidersTests(unittest.IsolatedAsyncioTestCase):
         resp = await provider.next_action("sys", messages, [])
         self.assertEqual(resp.tool_calls[0].name, "request_human_intervention")
         self.assertEqual(resp.tool_calls[0].arguments["reason"], "captcha_detected")
+
+        # Verify Gemini thought steps are captured and replayed statelessly
+        fake_interactions = _FakeGeminiInteractions()
+        fake_client = SimpleNamespace(interactions=fake_interactions)
+        g_prov = GeminiProvider(client=fake_client)
+        g_resp = await g_prov.next_action("sys", [{"role": "user", "content": "hi"}], [])
+        self.assertEqual(len(g_resp.thought_steps), 1)
+        self.assertEqual(g_resp.thought_steps[0]["signature"], "sig_1")
+
+        # Turn 2 replays thought step right before function_call
+        turn2_msgs = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "thought_steps": g_resp.thought_steps,
+                "tool_calls": [{"id": "fc_1", "name": "fill_secret", "arguments": {"slot": "current_password"}}],
+            },
+            {"role": "tool", "call_id": "fc_1", "name": "fill_secret", "content": "{}"},
+        ]
+        await g_prov.next_action("sys", turn2_msgs, [])
+        turn2_types = [s["type"] for s in fake_interactions.calls[1]["input"]]
+        self.assertEqual(turn2_types, ["user_input", "thought", "function_call", "function_result"])
+        self.assertEqual(fake_interactions.calls[1]["input"][1]["signature"], "sig_1")
+
+    async def test_openai_malformed_tool_args_and_deterministic_two_step_and_abort(self) -> None:
+        from vault_sentinel.llm.local_openai import _parse_tool_arguments
+
+        self.assertEqual(_parse_tool_arguments('```json\n{"selector": "#btn"}\n```'), {"selector": "#btn"})
+        self.assertEqual(_parse_tool_arguments("{broken json"), {})
+
+        det = DeterministicRuleProvider()
+        # Two-step login page: email input only -> fills username, then clicks Next
+        step1_msg = [
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "credential": {"handle": "cred_2", "change_password_url": "https://a.example.test/settings"},
+                        "initial_page": {
+                            "url": "https://a.example.test/login?two_step=1",
+                            "title": "Sign In",
+                            "notices": [],
+                            "inputs": [
+                                {"selector": "#username", "tag": "input", "type": "email", "name": "username", "id": "username", "has_value": False, "disabled": False}
+                            ],
+                            "actions": [
+                                {"selector": "#next-btn", "tag": "button", "type": "submit", "text": "Next", "href": ""}
+                            ],
+                        },
+                    }
+                ),
+            }
+        ]
+        r1 = await det.next_action("sys", step1_msg, [])
+        self.assertEqual(r1.tool_calls[0].name, "fill_secret")
+        self.assertEqual(r1.tool_calls[0].arguments["slot"], "username")
+
+        # Fast-fail when error notice appears
+        err_msg = [
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "credential": {"handle": "cred_2"},
+                        "initial_page": {
+                            "url": "https://a.example.test/login",
+                            "notices": ["Invalid credentials"],
+                            "inputs": [],
+                            "actions": [],
+                        },
+                    }
+                ),
+            }
+        ]
+        r_err = await det.next_action("sys", err_msg, [])
+        self.assertEqual(r_err.tool_calls[0].name, "complete_rotation")
+        self.assertFalse(r_err.tool_calls[0].arguments["success"])

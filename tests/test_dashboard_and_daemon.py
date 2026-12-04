@@ -330,3 +330,389 @@ class DashboardDaemonAndCliTests(unittest.TestCase):
                 server.should_exit = True
                 thread.join(timeout=3.0)
 
+    def test_dashboard_security_headers_origin_guard_and_crud_import_alert_apis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "api.vault"
+            apath = pathlib.Path(tmp) / "api_audit.jsonl"
+            fw = RedactionFirewall()
+            audit = TamperEvidentAuditLog(apath, firewall=fw)
+            vault = LocalEncryptedVault.create(
+                vpath,
+                "ApiMaster!2026",
+                kdf_params=FAST_TEST_KDF,
+                firewall=fw,
+            )
+            broker = SecretBroker(vault, fw, audit)
+            daemon = SentinelDaemon(broker, hibp_enabled=False)
+            app = create_dashboard_app(broker, daemon, auth_token="api-token-sec")
+
+            port = _free_port()
+            server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            headers = {"X-Sentinel-Token": "api-token-sec"}
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"{base}/", timeout=0.5) as resp:
+                            if resp.status == 200:
+                                self.assertIn("script-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+                                self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                                self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                # Static CSS/JS served cleanly
+                with urllib.request.urlopen(f"{base}/static/styles.css", timeout=2.0) as css_resp:
+                    self.assertEqual(css_resp.status, 200)
+                with urllib.request.urlopen(f"{base}/static/app.js", timeout=2.0) as js_resp:
+                    self.assertEqual(js_resp.status, 200)
+
+                # Reject cross-site Sec-Fetch-Site and non-loopback Origin
+                with self.assertRaises(urllib.error.HTTPError) as sec_ctx:
+                    _http_json(
+                        f"{base}/api/status",
+                        headers={**headers, "Sec-Fetch-Site": "cross-site"},
+                    )
+                self.assertEqual(sec_ctx.exception.code, 403)
+
+                with self.assertRaises(urllib.error.HTTPError) as orig_ctx:
+                    _http_json(
+                        f"{base}/api/status",
+                        headers={**headers, "Origin": "https://evil.example.test"},
+                    )
+                self.assertEqual(orig_ctx.exception.code, 403)
+
+                # Write-only credential creation (manual & generated)
+                _, created = _http_json(
+                    f"{base}/api/credentials",
+                    method="POST",
+                    headers=headers,
+                    body={
+                        "site_name": "PortalOne",
+                        "login_url": "https://portal.example.test/login",
+                        "username": "portal_user@example.com",
+                        "password": "ManualSecret!2026",
+                        "generate_password": False,
+                    },
+                )
+                h1 = created["handle"]
+                self.assertNotIn("ManualSecret!2026", json.dumps(created))
+                self.assertNotIn("portal_user@example.com", json.dumps(created))
+
+                _, created_gen = _http_json(
+                    f"{base}/api/credentials",
+                    method="POST",
+                    headers=headers,
+                    body={
+                        "site_name": "GenPortal",
+                        "login_url": "https://gen.example.test/login",
+                        "username": "gen_user@example.com",
+                        "generate_password": True,
+                    },
+                )
+                h2 = created_gen["handle"]
+
+                # PATCH metadata
+                _, patched = _http_json(
+                    f"{base}/api/credentials/{h1}",
+                    method="PATCH",
+                    headers=headers,
+                    body={"site_name": "PortalUpdated", "change_password_url": "https://portal.example.test/pw"},
+                )
+                self.assertEqual(patched["site_name"], "PortalUpdated")
+
+                # CSV import
+                _, imp = _http_json(
+                    f"{base}/api/import/csv",
+                    method="POST",
+                    headers=headers,
+                    body={
+                        "csv_text": "name,url,username,password,note\nShop,https://shop.example.test/login,shopper@example.com,ShopCsvPass!123,ok\n"
+                    },
+                )
+                self.assertEqual(imp["imported_count"], 1)
+                self.assertNotIn("ShopCsvPass!123", json.dumps(imp))
+
+                # Breach alert parse
+                google_sender = "no-reply@" + "accounts.google.com"
+                eml = (
+                    f"From: Google <{google_sender}>\r\n"
+                    "Subject: Security alert: compromised password found in a data breach\r\n"
+                    "Message-ID: <dash-alert@example.test>\r\n\r\n"
+                    "Exposed password on https://shop.example.test/login.\r\n"
+                )
+                _, parsed_alert = _http_json(
+                    f"{base}/api/alerts/parse",
+                    method="POST",
+                    headers=headers,
+                    body={"eml_text": eml},
+                )
+                self.assertTrue(parsed_alert["detected"])
+                self.assertEqual(len(parsed_alert["matched_findings"]), 1)
+
+                # Status reflects health score and counts
+                _, st = _http_json(f"{base}/api/status", headers=headers)
+                self.assertEqual(st["total_credentials"], 3)
+                self.assertEqual(st["compromised_count"], 1)
+                self.assertLess(st["health_score"], 100)
+
+                # Delete entry
+                _, deleted = _http_json(
+                    f"{base}/api/credentials/{h2}",
+                    method="DELETE",
+                    headers=headers,
+                )
+                self.assertTrue(deleted["deleted"])
+            finally:
+                server.should_exit = True
+                thread.join(timeout=3.0)
+
+    def test_cli_edit_remove_rekey_status_systemd_and_clean_errors(self) -> None:
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = str(pathlib.Path(tmp) / "cli2.vault")
+            apath = str(pathlib.Path(tmp) / "cli2_audit.jsonl")
+            env = {
+                **os.environ,
+                "VS_MASTER_1": "CliMasterOne!1",
+                "VS_MASTER_2": "CliMasterTwo!2",
+                "VS_ENTRY_PW": "EntrySecret!99",
+                "VAULT_SENTINEL_FAST_KDF": "1",
+            }
+            self.assertEqual(
+                runner.invoke(
+                    cli_main,
+                    ["init", "--vault", vpath, "--audit-log", apath, "--passphrase-env", "VS_MASTER_1"],
+                    env=env,
+                ).exit_code,
+                0,
+            )
+            r_add = runner.invoke(
+                cli_main,
+                [
+                    "add",
+                    "--vault", vpath,
+                    "--audit-log", apath,
+                    "--passphrase-env", "VS_MASTER_1",
+                    "--site", "OldSite",
+                    "--login-url", "https://old.example.test/login",
+                    "--username", "alice@example.com",
+                    "--password-env", "VS_ENTRY_PW",
+                ],
+                env=env,
+            )
+            self.assertEqual(r_add.exit_code, 0)
+            handle = [tok.split("=", 1)[1] for tok in r_add.output.split() if tok.startswith("handle=")][0]
+
+            # Wrong passphrase produces clean ClickException error (no Python traceback)
+            r_bad = runner.invoke(
+                cli_main,
+                ["list", "--vault", vpath, "--audit-log", apath, "--passphrase-env", "VS_MASTER_2"],
+                env=env,
+            )
+            self.assertNotEqual(r_bad.exit_code, 0)
+            self.assertNotIn("Traceback", r_bad.output)
+
+            # Edit
+            r_edit = runner.invoke(
+                cli_main,
+                [
+                    "edit", handle,
+                    "--vault", vpath,
+                    "--audit-log", apath,
+                    "--passphrase-env", "VS_MASTER_1",
+                    "--site", "NewSite",
+                    "--change-url", "https://old.example.test/pw",
+                ],
+                env=env,
+            )
+            self.assertEqual(r_edit.exit_code, 0, msg=r_edit.output)
+            self.assertIn("NewSite", r_edit.output)
+
+            # Rekey
+            r_rekey = runner.invoke(
+                cli_main,
+                [
+                    "rekey",
+                    "--vault", vpath,
+                    "--audit-log", apath,
+                    "--passphrase-env", "VS_MASTER_1",
+                    "--new-passphrase-env", "VS_MASTER_2",
+                ],
+                env=env,
+            )
+            self.assertEqual(r_rekey.exit_code, 0, msg=r_rekey.output)
+
+            # Status with new passphrase
+            r_status = runner.invoke(
+                cli_main,
+                ["status", "--vault", vpath, "--audit-log", apath, "--passphrase-env", "VS_MASTER_2", "--json-out"],
+                env=env,
+            )
+            self.assertEqual(r_status.exit_code, 0, msg=r_status.output)
+            status_json = json.loads(r_status.output)
+            self.assertTrue(status_json["vault"]["unlocked"])
+            self.assertEqual(status_json["vault"]["total_credentials"], 1)
+
+            # Remove
+            r_rm = runner.invoke(
+                cli_main,
+                ["remove", handle, "--vault", vpath, "--audit-log", apath, "--passphrase-env", "VS_MASTER_2", "--yes"],
+                env=env,
+            )
+            self.assertEqual(r_rm.exit_code, 0, msg=r_rm.output)
+
+            # Systemd unit generator
+            r_unit = runner.invoke(cli_main, ["systemd-unit", "--interval", "1800"], env=env)
+            self.assertEqual(r_unit.exit_code, 0)
+            self.assertIn("--interval 1800", r_unit.output)
+
+    def test_dashboard_playwright_ui_e2e(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from vault_sentinel.browser.blind_browser import _ensure_playwright_browsers_path
+        from vault_sentinel.models import RotationProgressEvent, RotationResult
+
+        _ensure_playwright_browsers_path()
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "ui_e2e.vault"
+            apath = pathlib.Path(tmp) / "ui_e2e_audit.jsonl"
+            fw = RedactionFirewall()
+            audit = TamperEvidentAuditLog(apath, firewall=fw)
+            vault = LocalEncryptedVault.create(
+                vpath,
+                "UiMaster!2026",
+                kdf_params=FAST_TEST_KDF,
+                firewall=fw,
+            )
+            broker = SecretBroker(vault, fw, audit)
+            daemon = SentinelDaemon(broker, hibp_enabled=False)
+            coordinator = HitlCoordinator()
+
+            app = None
+
+            async def ui_runner(handle: str, dry_run: bool, verify_relogin: bool) -> RotationResult:
+                del dry_run, verify_relogin
+                app.state.active_rotations[handle] = RotationProgressEvent(
+                    handle=handle,
+                    stage="hitl_waiting",
+                    step=2,
+                    max_steps=15,
+                    message="Waiting for MFA code via dashboard...",
+                ).model_dump()
+                reply = await coordinator.handle_prompt(
+                    HitlPrompt(
+                        request_id="hitl_ui_1",
+                        handle=handle,
+                        reason="mfa_required",
+                        message="Enter authenticator code for UI Portal",
+                        current_url="https://ui.example.test/mfa",
+                    )
+                )
+                if reply == "otp:991122":
+                    broker.prepare_rotation(handle)
+                    broker.commit_rotation(handle)
+                    return RotationResult(
+                        handle=handle,
+                        status="rotated",
+                        steps_taken=3,
+                        verified_relogin=True,
+                        message="Rotated via Playwright UI HITL flow",
+                    )
+                return RotationResult(
+                    handle=handle,
+                    status="aborted",
+                    steps_taken=2,
+                    verified_relogin=False,
+                    message="Aborted",
+                )
+
+            app = create_dashboard_app(
+                broker,
+                daemon,
+                auth_token="ui-e2e-token-123",
+                rotation_runner=ui_runner,
+                hitl_coordinator=coordinator,
+            )
+            port = _free_port()
+            server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"{base}/", timeout=0.5) as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                console_errors: list[str] = []
+                page_errors: list[str] = []
+                external_requests: list[str] = []
+
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    page = browser.new_page()
+                    page.on(
+                        "console",
+                        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+                    )
+                    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+                    page.on(
+                        "request",
+                        lambda req: external_requests.append(req.url)
+                        if not req.url.startswith(base)
+                        else None,
+                    )
+
+                    page.goto(f"{base}/", wait_until="networkidle")
+                    page.locator("#empty-add-btn").wait_for(state="visible", timeout=5000)
+
+                    # Add credential via UI modal (manual password, write-only)
+                    page.click("#empty-add-btn")
+                    page.fill("#cred-site-name", "UI Portal")
+                    page.fill("#cred-login-url", "https://ui.example.test/login")
+                    page.fill("#cred-username", "ui_user@example.com")
+                    page.uncheck("#cred-gen-pw")
+                    page.fill("#cred-password", "UiSecretPass!2025")
+                    page.click("#cred-modal-submit")
+
+                    row = page.locator("#cred-rows tr").first
+                    row.wait_for(state="visible", timeout=5000)
+                    self.assertIn("UI Portal", row.inner_text())
+                    self.assertIn("u***@example.com", row.inner_text())
+
+                    # Trigger rotation and confirm HITL banner surfaces automatically via fast polling (no Refresh click)
+                    row.locator('button[data-cred-action="rotate"]').click()
+                    otp_input = page.locator("#otp-hitl_ui_1")
+                    otp_input.wait_for(state="visible", timeout=5000)
+                    otp_input.fill("991122")
+                    page.locator('button[data-hitl-action="approve"][data-request-id="hitl_ui_1"]').click()
+
+                    page.wait_for_function(
+                        "() => document.getElementById('toast').textContent.includes('rotated')",
+                        timeout=5000,
+                    )
+
+                    dom_html = page.content()
+                    dom_text = page.locator("body").inner_text()
+                    for secret in ("UiMaster!2026", "UiSecretPass!2025", "ui_user@example.com", "991122"):
+                        self.assertNotIn(secret, dom_html)
+                        self.assertNotIn(secret, dom_text)
+
+                    browser.close()
+
+                self.assertEqual(console_errors, [], msg=f"Console errors: {console_errors}")
+                self.assertEqual(page_errors, [], msg=f"Page errors: {page_errors}")
+                self.assertEqual(external_requests, [], msg=f"External requests: {external_requests}")
+            finally:
+                server.should_exit = True
+                thread.join(timeout=3.0)
+

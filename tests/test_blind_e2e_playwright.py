@@ -209,3 +209,48 @@ class BlindPlaywrightE2ETests(unittest.IsolatedAsyncioTestCase):
                 transcript_blob,
                 "MFA LLM transcript",
             )
+
+    async def test_e2e_two_step_login_rotation_with_progress_and_zero_knowledge(self) -> None:
+        master_pass = "MasterVaultPass!2026"
+        old_pass = "OldTwoStep!2025"
+        username = "two_step_user@example.com"
+        progress_stages: list[str] = []
+
+        with MockTargetServer(username=username, initial_password=old_pass) as srv, tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "twostep.vault"
+            apath = pathlib.Path(tmp) / "audit.jsonl"
+
+            fw = RedactionFirewall()
+            audit = TamperEvidentAuditLog(apath, firewall=fw)
+            vault = LocalEncryptedVault.create(vpath, master_pass, kdf_params=FAST_TEST_KDF, firewall=fw)
+            view = vault.add_entry(
+                site_name="TwoStepPortal",
+                login_url=f"{srv.base_url}/login?two_step=1",
+                change_password_url=f"{srv.base_url}/settings/security",
+                username=username,
+                password=old_pass,
+            )
+            broker = SecretBroker(vault, fw, audit)
+            spy_llm = RecordingLLMProvider(DeterministicRuleProvider())
+            agent = BlindRotationAgent(broker, spy_llm, headless=True)
+
+            result = await agent.rotate_credential(
+                view.handle,
+                max_steps=20,
+                verify_relogin=True,
+                on_progress=lambda ev: progress_stages.append(ev.stage),
+            )
+            self.assertEqual(result.status, "rotated", msg=result.message)
+            self.assertTrue(result.verified_relogin)
+            self.assertNotEqual(srv.current_password, old_pass)
+            self.assertIn("preparing", progress_stages)
+            self.assertIn("verifying_relogin", progress_stages)
+            self.assertEqual(progress_stages[-1], "committed")
+
+            transcript_blob = json.dumps(spy_llm.transcripts)
+            _assert_zero_secret_leakage(
+                self,
+                [master_pass, old_pass, srv.current_password, username],
+                transcript_blob,
+                "Two-step LLM transcript",
+            )
