@@ -458,6 +458,10 @@ textarea {
   font-family: inherit;
 }
 
+input[type="search"] {
+  min-width: 245px;
+}
+
 .input-control:focus,
 input:focus,
 select:focus,

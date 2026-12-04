@@ -58,14 +58,19 @@
     }
     const res = await fetch(path, Object.assign({}, options, { headers }));
     if (!res.ok) {
-      let detail = '';
-      try {
-        const errJson = await res.json();
-        detail = errJson.detail || JSON.stringify(errJson);
-      } catch (_) {
-        detail = await res.text();
+      const rawText = await res.text();
+      let detail = rawText.trim();
+      if (detail) {
+        try {
+          const errJson = JSON.parse(detail);
+          if (errJson && typeof errJson === 'object') {
+            detail = errJson.detail || JSON.stringify(errJson);
+          }
+        } catch (_) {
+          // Preserve plain-text error response
+        }
       }
-      throw new Error(`HTTP ${res.status}: ${detail}`);
+      throw new Error(`HTTP ${res.status}: ${detail || res.statusText || 'Request failed'}`);
     }
     return res.json();
   }
