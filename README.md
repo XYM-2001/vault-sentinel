@@ -39,6 +39,7 @@ flowchart TB
     end
 
     subgraph UNTRUSTED["Untrusted Reasoning Zone (Zero Secrets)"]
+        MCP_HOST["Antigravity (agy) / MCP Host (Zero API Key)"]
         GEMINI["Gemini Interactions API (store=False)"]
         LOCAL_LLM["Local OpenAI API (Ollama / LM Studio)"]
         RULES["Deterministic Rule Planner (Offline)"]
@@ -48,6 +49,7 @@ flowchart TB
 
     subgraph TRUSTED["Trusted Local Vault & Broker Zone"]
         BROKER["SecretBroker (Domain Pinning + Two-Phase Rotation)"]
+        MCP["VaultSentinelMCPServer (Stdio JSON-RPC 2.0)"]
         AGENT["BlindRotationAgent (Tool Loop + Clean Relogin Check)"]
         BROWSER["BlindBrowserSession (Playwright Direct fill())"]
         VAULT["LocalEncryptedVault (Argon2id + AES-256-GCM 0o600)"]
@@ -62,7 +64,9 @@ flowchart TB
     DASH --> BROKER
     DAEMON --> DETECTORS
 
+    MCP <-->|"Scrubbed Stdio JSON-RPC 2.0"| FW
     AGENT <-->|"Scrubbed DOM & Tool Calls"| FW
+    FW <-->|"Opaque cred_... Handles"| MCP_HOST
     FW <-->|"Opaque cred_... Handles"| GEMINI
     FW <-->|"Opaque cred_... Handles"| LOCAL_LLM
     FW <-->|"Opaque cred_... Handles"| RULES
@@ -71,6 +75,8 @@ flowchart TB
     FW --> DASH
     FW --> AUDIT
 
+    MCP --> BROKER
+    MCP --> BROWSER
     AGENT --> BROKER
     AGENT --> BROWSER
     BROKER -->|"Plaintext After Host Pin Check"| BROWSER
@@ -118,13 +124,14 @@ sequenceDiagram
 | Area | Capabilities |
 | --- | --- |
 | **Blind-LLM Security Boundary** | Reasoning agents receive only opaque handles (`cred_...`), masked usernames (`a***@example.com`), pinned domains, and scrubbed DOM metadata. `RedactionFirewall` strips raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped secret variants before any data leaves the trusted zone. |
+| **Zero-Knowledge MCP Server (`agy` Ready)** | Built-in zero-dependency stdio MCP server (`vault-sentinel mcp`) lets **Antigravity (`agy`)**, **Gemini CLI**, or any MCP host drive blind scanning, risk triage, and interactive browser password rotation using your existing host sign-in—**no separate `GEMINI_API_KEY` required** and zero plaintext secrets exposed. |
 | **Adaptive Blind Browser Agent** | Supports 1-step & 2-step logins, **adaptive password policy negotiation** (`regenerate_candidate` when a site enforces max length or symbol restrictions), cookie/modal overlay dismissal, W3C `/.well-known/change-password` discovery, and **pinned same-origin iframe** inspection & direct `fill()`. |
 | **Autonomous Batch Remediation** | `RemediationOrchestrator` performs blind risk triage (`critical` -> `low`), executes prioritized multi-credential `auto-rotate` campaigns, automatically re-audits cross-site password reuse after rotations, and tracks Vault Health Score deltas. |
 | **Encrypted Local Vault & Adapters** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `fsync` + `os.replace`, `RLock` thread safety, nested `batch_write()`, master passphrase `rekey`, and pluggable **KeePassXC** / **Bitwarden** CLI adapters. |
 | **Multi-Manager CSV Import** | Imports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports (via CLI or in-memory via dashboard) with deduplication, URL normalization, and `--shred-source` secure deletion. |
 | **Multi-Source Leak Detection** | **HIBP k-Anonymity** (5-char SHA-1 prefix only, `Add-Padding: true`, retries, concurrent unique-prefix prefetch), **Blind Hygiene Audit** (keyed HMAC-SHA-256 reuse, entropy, predictable patterns, age), and **Google Alert / Breach Email Parser** (`.eml`/`.mbox`/IMAP with local PII stripping). |
 | **Anti-Phishing & Two-Phase Rotation** | Enforces HTTPS and exact/subdomain pinning on `allowed_domains` across redirects, child iframes, and post-MFA transitions; verifies re-login in a clean browser context before committing; archives prior/abandoned passwords to prevent lockouts. |
-| **Human-in-the-Loop (HITL)** | Automatically pauses on MFA/2FA/OTP or CAPTCHA gates and surfaces prompts in the CLI or live dashboard—never attempts to bypass security controls. |
+| **Human-in-the-Loop (HITL)** | Automatically pauses on MFA/2FA/OTP or CAPTCHA gates and surfaces prompts in the CLI, live dashboard, or headed MCP browser window—never attempts to bypass security controls. |
 | **Pluggable & Hybrid LLM Planners** | **Hybrid Planner** (`HybridLLMProvider` combining deterministic fast-path with automatic LLM escalation & loop breaking), **Gemini Interactions API** (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature continuity), **Local OpenAI-compatible** (Ollama / LM Studio / vLLM), and **Deterministic Rule Planner** (100% offline). |
 | **Hardened Local Dashboard** | Loopback-only (`127.0.0.1` / `localhost`) FastAPI console with strict `Content-Security-Policy` (`script-src 'self'`), cross-site `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, Vault Health Score ring, Autonomous Remediation Plan modal, write-only CRUD/import modals, and tamper-evident audit timeline. |
 
@@ -184,7 +191,24 @@ vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault 
 vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider local --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
 ```
 
-### 4. Launch the Local-Only Dashboard & Monitoring Daemon
+### 4. Use with Antigravity (`agy`) or Gemini CLI (Zero API Key via MCP)
+
+Connect Vault Sentinel as a local zero-knowledge stdio MCP server so **Antigravity (`agy`)**, **Gemini CLI**, or any MCP host drives scanning, risk triage, and interactive password rotation using your existing host sign-in—**no `GEMINI_API_KEY` required** and zero plaintext secrets exposed:
+
+```bash
+# 1. Print ready-to-paste MCP client JSON configuration (uses --headed by default for 2FA/CAPTCHA)
+vault-sentinel mcp-config --vault ~/.vault-sentinel/default.vault
+
+# Or point to a chmod-600 passphrase file instead of an environment variable:
+vault-sentinel mcp-config --vault ~/.vault-sentinel/default.vault --passphrase-file ~/.vault-sentinel/passphrase.txt
+```
+
+Paste the printed `mcpServers` block into your Antigravity (`agy`) or Gemini CLI MCP config, then ask your agent directly:
+> *"Scan my vault, show me the highest-risk passwords, and rotate the top compromised credential."*
+
+When a site prompts for 2FA/MFA or CAPTCHA, the agent pauses and asks you to complete verification directly in the open Chromium window—you never paste OTP codes into chat.
+
+### 5. Launch the Local-Only Dashboard & Monitoring Daemon
 
 ```bash
 vault-sentinel dashboard --vault ~/.vault-sentinel/default.vault --port 8765 --provider hybrid
@@ -195,7 +219,7 @@ vault-sentinel daemon --vault ~/.vault-sentinel/default.vault --interval 3600
 vault-sentinel systemd-unit --interval 3600
 ```
 
-### 5. Verify Audit Log Integrity
+### 6. Verify Audit Log Integrity
 
 ```bash
 vault-sentinel verify-audit --audit-log ~/.vault-sentinel/audit.jsonl
@@ -219,6 +243,8 @@ vault-sentinel verify-audit --audit-log ~/.vault-sentinel/audit.jsonl
 | `vault-sentinel plan` | Generate a blind risk-ranked remediation plan (`--min-severity`, `--json-out`). |
 | `vault-sentinel auto-rotate` | Autonomously triage and batch-rotate at-risk credentials (`--min-severity`, `--limit`, `--provider`). |
 | `vault-sentinel rotate <handle>` | Run blind Playwright password rotation (`--provider`, `--dry-run`, `--verify-hibp`, `--length`). |
+| `vault-sentinel mcp` | Run the zero-knowledge stdio MCP server for Antigravity (`agy`), Gemini CLI, & MCP hosts. |
+| `vault-sentinel mcp-config` | Print ready-to-paste `mcpServers` JSON configuration for your MCP client. |
 | `vault-sentinel dashboard` | Launch loopback-only FastAPI dashboard (`--provider`, `--no-hibp`, `--open`). |
 | `vault-sentinel daemon` | Run periodic background scanning (`--interval`, `--once`, `--alerts-dir`). |
 | `vault-sentinel status` | Inspect vault posture score, audit chain integrity, Playwright, and LLM readiness. |
@@ -242,9 +268,10 @@ vault-sentinel/
 │   ├── agent.py                 # BlindRotationAgent orchestration, tool loop & relogin check
 │   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
 │   ├── broker.py                # SecretBroker (domain pinning, two-phase & adaptive regen)
-│   ├── cli.py                   # Click CLI entrypoint (17 commands)
+│   ├── cli.py                   # Click CLI entrypoint (19 commands)
 │   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
 │   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
+│   ├── mcp_server.py            # Zero-knowledge stdio MCP server for Antigravity / MCP hosts
 │   ├── models.py                # VaultEntry, BlindCredentialView, Remediation & Health models
 │   ├── orchestrator.py          # Blind risk triage & autonomous batch remediation campaigns
 │   ├── policy.py                # Adaptive target-site password policy parser
@@ -254,7 +281,7 @@ vault-sentinel/
 │   ├── detectors/               # HIBP k-anonymity, blind hygiene, email alert parser
 │   ├── llm/                     # Hybrid, Gemini Interactions API, Local OpenAI, Deterministic
 │   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer
-├── tests/                       # Unit, adversarial zero-knowledge, & Playwright E2E suite
+├── tests/                       # Unit, adversarial zero-knowledge, MCP, & Playwright E2E suite
 ├── README.md
 └── SECURITY.md                  # Threat model, cryptographic spec, & anti-exfiltration controls
 ```

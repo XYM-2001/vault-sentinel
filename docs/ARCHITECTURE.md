@@ -32,6 +32,7 @@ flowchart TB
     end
 
     subgraph UNTRUSTED["Untrusted Reasoning Zone (Zero Plaintext Access)"]
+        MCP_HOST["Antigravity (agy) / MCP Host — Zero API Key"]
         GEMINI["GeminiProvider — Interactions API store=False"]
         LOCAL_LLM["OpenAICompatibleProvider — Ollama / LM Studio / vLLM"]
         RULES["DeterministicRuleProvider — Offline State Machine"]
@@ -44,6 +45,7 @@ flowchart TB
 
     subgraph TRUSTED["Trusted Local Vault & Broker Zone (In-Process Python)"]
         BROKER["SecretBroker — Domain Pinning & Two-Phase Orchestration"]
+        MCP["VaultSentinelMCPServer — Stdio JSON-RPC 2.0 (17 Blind Tools)"]
         AGENT["BlindRotationAgent — Tool Loop & Relogin Verification"]
         BROWSER["BlindBrowserSession — Playwright Chromium Direct fill()"]
 
@@ -70,7 +72,9 @@ flowchart TB
     UI --> BROKER
     DAEMON --> BROKER
 
+    MCP <-->|"Scrubbed Stdio JSON-RPC 2.0"| REDACT
     AGENT <-->|"Sanitized DOM Metadata & Tool Calls"| REDACT
+    REDACT <-->|"Opaque Handles Only"| MCP_HOST
     REDACT <-->|"Opaque Handles Only"| GEMINI
     REDACT <-->|"Opaque Handles Only"| LOCAL_LLM
     REDACT <-->|"Opaque Handles Only"| RULES
@@ -81,6 +85,8 @@ flowchart TB
     REDACT --> CLI
     REDACT --> AUDIT
 
+    MCP --> BROKER
+    MCP --> BROWSER
     AGENT --> BROKER
     AGENT --> BROWSER
     BROKER -->|"Plaintext After Host Pin Check"| BROWSER
@@ -345,5 +351,6 @@ flowchart LR
 | [`llm/deterministic.py`](../src/vault_sentinel/llm/deterministic.py) | Untrusted | `DeterministicRuleProvider` zero-API-key rule planner supporting 1-step & 2-step logins, overlays, adaptive policy negotiation, well-known discovery, HITL, and fast error abort. |
 | [`detectors/`](../src/vault_sentinel/detectors/) | Trusted | `HIBPKAnonymityDetector`, `PasswordHygieneAuditor`, and `GoogleAlertEmailParser` / `LocalImapAlertSource`. |
 | [`daemon.py`](../src/vault_sentinel/daemon.py) | Trusted | `SentinelDaemon` periodic scanning with offline warning resilience and `generate_systemd_unit()`. |
+| [`mcp_server.py`](../src/vault_sentinel/mcp_server.py) | Boundary | Zero-dependency stdio JSON-RPC 2.0 MCP server (`VaultSentinelMCPServer`) exposing 17 blind triage & interactive browser rotation tools so Antigravity (`agy`) or Gemini CLI can act as the agentic brain with zero API key and zero plaintext leakage. |
 | [`dashboard/`](../src/vault_sentinel/dashboard/) | Presentation | Loopback-only FastAPI app + strict-CSP vanilla HTML/CSS/JS security console with Autonomous Remediation modal. |
-| [`cli.py`](../src/vault_sentinel/cli.py) | Presentation | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`). |
+| [`cli.py`](../src/vault_sentinel/cli.py) | Presentation | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`). |

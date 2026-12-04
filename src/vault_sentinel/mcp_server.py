@@ -1,0 +1,930 @@
+"""Zero-knowledge Model Context Protocol (MCP) stdio server for Vault Sentinel.
+
+Allows external AI agents — such as Antigravity (agy), Gemini CLI, or any
+MCP-compatible host — to act as the agentic reasoning brain for scanning,
+risk triage, and interactive password rotation WITHOUT a separate Gemini API
+key and WITHOUT ever receiving plaintext passwords, unmasked usernames, OTP
+codes, or vault master passphrases.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import json
+import pathlib
+import secrets
+import shutil
+import sys
+from typing import Any, Literal, Optional, TextIO
+
+from . import __version__
+from .agent import verify_relogin_with_pending
+from .broker import DomainPinningError, SecretBroker
+from .browser.blind_browser import BlindBrowserSession
+from .daemon import SentinelDaemon
+from .detectors.hygiene import PasswordHygieneAuditor
+from .llm.deterministic import DeterministicRuleProvider
+from .models import PasswordPolicy, compute_vault_health_score, utc_now_iso
+from .orchestrator import RemediationOrchestrator, SeverityLevel, score_credential_risk
+from .redaction import SecretLeakDetectedError
+
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+MAX_REGENERATIONS_PER_SESSION = 4
+
+MCP_SERVER_INSTRUCTIONS = """Vault Sentinel Zero-Knowledge MCP Server.
+
+Security Boundary:
+- You NEVER see plaintext passwords, unmasked usernames, OTP codes, or master passphrases.
+- You receive only opaque credential handles (`cred_...`), masked usernames, pinned domains,
+  risk triage scores, and scrubbed page descriptors (`browser_inspect` never reads input `.value`).
+- All outputs pass through `RedactionFirewall` before leaving the local trusted process.
+
+Recommended Workflow:
+1. Triage: Call `vault_scan` (optional) and `vault_plan` or `vault_list` to find at-risk handles.
+2. Start rotation: Call `rotation_start(handle=...)` to stage a CSPRNG `pending_password` inside
+   the encrypted vault and open the pinned login page in Playwright.
+3. Drive the form blindly:
+   - Use `browser_fill_secret(session_id, selector, slot)` with `slot` in
+     {"username", "current_password", "pending_password"} to inject secrets directly inside Playwright.
+   - Use `browser_click`, `browser_navigate`, `browser_dismiss_overlays`,
+     `browser_probe_well_known`, `browser_press_key`, `browser_scroll`, `browser_wait`, and
+     `browser_inspect` to navigate through login and change-password flows.
+   - If the site rejects the generated password due to length or character restrictions, call
+     `rotation_regenerate_candidate` with the adapted constraints and retry.
+4. Human-in-the-Loop (2FA / MFA / CAPTCHA):
+   - If `hitl_blocker` is `"mfa_required"` or `"captcha_detected"`, STOP and ask the user to
+     complete verification directly in the open browser window (never ask the user to paste OTP
+     codes into chat and never attempt to bypass CAPTCHAs). Once the user confirms, call
+     `browser_inspect` and continue.
+5. Finish safely:
+   - Call `rotation_finish(session_id, success=true, summary=...)` once the site confirms the
+     password change. Vault Sentinel verifies re-login in a fresh browser context before committing
+     the new password and archiving the old password.
+   - If blocked or canceled, call `rotation_finish(session_id, success=false, summary=...)` to
+     abort cleanly and close the browser while keeping the old password intact."""
+
+
+def _tool_spec(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: Optional[list[str]] = None,
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required or [],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": open_world,
+        },
+    }
+
+
+MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    _tool_spec(
+        "vault_list",
+        "List blind credential metadata (opaque handles, masked usernames, pinned domains, compromise & hygiene flags) and overall Vault Health Score.",
+        {
+            "filter": {
+                "type": "string",
+                "enum": ["all", "compromised", "hygiene", "at_risk", "pending", "healthy"],
+                "description": "Optional status filter (defaults to 'all').",
+            },
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "vault_get",
+        "Get blind metadata and computed risk priority score for a single credential handle.",
+        {
+            "handle": {"type": "string", "description": "Opaque credential handle (e.g. cred_...)."},
+        },
+        required=["handle"],
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "vault_scan",
+        "Run HIBP k-anonymity breach check (5-char SHA-1 prefix only), local blind HMAC hygiene audit, and configured local email alert scan.",
+        {
+            "hibp_enabled": {
+                "type": "boolean",
+                "description": "Enable or disable online HIBP k-anonymity lookup for this scan.",
+            },
+        },
+        read_only=False,
+        idempotent=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "vault_plan",
+        "Generate a blind risk-ranked remediation plan ordered by severity and priority score.",
+        {
+            "min_severity": {
+                "type": "string",
+                "enum": ["critical", "high", "medium", "low"],
+                "description": "Minimum severity threshold (defaults to 'medium').",
+            },
+            "include_healthy": {
+                "type": "boolean",
+                "description": "Include credentials with no active risk signals (defaults to false).",
+            },
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "audit_verify",
+        "Verify the SHA-256 hash chain integrity of the tamper-evident audit log and return recent sanitized events.",
+        {
+            "limit": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 200,
+                "description": "Number of most recent audit events to include (defaults to 20).",
+            },
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "rotation_start",
+        "Stage a CSPRNG pending_password inside the vault, enforce domain pinning, launch a blind Playwright browser session, and open the target login page.",
+        {
+            "handle": {"type": "string", "description": "Opaque credential handle to rotate."},
+            "length": {
+                "type": "integer",
+                "minimum": 8,
+                "maximum": 128,
+                "description": "Initial generated password length (defaults to 24).",
+            },
+            "include_symbols": {
+                "type": "boolean",
+                "description": "Include symbols in initial generated password (defaults to true).",
+            },
+            "verify_hibp": {
+                "type": "boolean",
+                "description": "Verify generated candidate against HIBP k-anonymity (defaults to false).",
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Validate domain pinning and candidate generation without launching a browser (defaults to false).",
+            },
+        },
+        required=["handle"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_inspect",
+        "Inspect sanitized page notices, password policy hints, visible form inputs (zero .value reads), clickable actions, pinned same-origin iframes, and HITL blockers.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID returned by rotation_start."},
+        },
+        required=["session_id"],
+        read_only=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_navigate",
+        "Navigate the active blind browser session to a pinned HTTPS URL (verifies domain pinning before and after redirects).",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "url": {"type": "string", "description": "Target URL within the credential's allowed_domains."},
+        },
+        required=["session_id", "url"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_fill_secret",
+        "Inject a vault secret directly into a form input inside Playwright without ever exposing plaintext to the LLM (enforces domain pinning on main frame and child iframes).",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "selector": {"type": "string", "description": "CSS selector returned by browser_inspect."},
+            "slot": {
+                "type": "string",
+                "enum": ["username", "current_password", "pending_password"],
+                "description": "Which secret slot from the active credential handle to inject.",
+            },
+        },
+        required=["session_id", "selector", "slot"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_click",
+        "Click a button or link selector (main frame or pinned child iframe), re-verify domain pinning, and return the updated sanitized page state.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "selector": {"type": "string", "description": "CSS selector returned by browser_inspect."},
+        },
+        required=["session_id", "selector"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_dismiss_overlays",
+        "Safely dismiss visible cookie banners or non-authentication modal overlays (never touches dialogs containing password inputs).",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+        },
+        required=["session_id"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_probe_well_known",
+        "Probe the W3C /.well-known/change-password endpoint on the active pinned origin and restore the prior page if unavailable.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+        },
+        required=["session_id"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_press_key",
+        "Press a safe navigation or form-submission key and return the updated sanitized page state.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "key": {
+                "type": "string",
+                "enum": ["Enter", "Escape", "Tab", "Space", "ArrowDown", "ArrowUp"],
+                "description": "Allowed safe keyboard key.",
+            },
+        },
+        required=["session_id", "key"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_scroll",
+        "Scroll the browser viewport up or down to reveal off-screen controls and return updated page descriptors.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "direction": {
+                "type": "string",
+                "enum": ["down", "up"],
+                "description": "Scroll direction (defaults to 'down').",
+            },
+        },
+        required=["session_id"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "browser_wait",
+        "Wait briefly for SPA/XHR transitions to settle, re-verify domain pinning, and return updated page descriptors.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 8000,
+                "description": "Wait timeout in milliseconds (defaults to 2000).",
+            },
+        },
+        required=["session_id"],
+        read_only=True,
+        open_world=True,
+    ),
+    _tool_spec(
+        "rotation_regenerate_candidate",
+        "Adaptively regenerate the staged pending_password inside the vault to satisfy target-site length or character restrictions (capped at 4 regenerations per session).",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "length": {
+                "type": "integer",
+                "minimum": 8,
+                "maximum": 128,
+                "description": "Adapted password length.",
+            },
+            "include_symbols": {
+                "type": "boolean",
+                "description": "Whether to include symbols in the adapted password.",
+            },
+            "allowed_symbols": {
+                "type": "string",
+                "description": "Optional explicit subset of allowed symbol characters.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Short non-secret description of the site policy constraint.",
+            },
+        },
+        required=["session_id", "length", "include_symbols"],
+        read_only=False,
+    ),
+    _tool_spec(
+        "rotation_finish",
+        "Finish a blind rotation session. When success=true, verifies re-login in a fresh browser context (unless verify_relogin=false), commits the new password, archives the old password, re-audits password reuse, and closes the browser. When success=false, aborts cleanly and preserves the old password.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "success": {
+                "type": "boolean",
+                "description": "True if the target site confirmed the password change; false to abort.",
+            },
+            "summary": {
+                "type": "string",
+                "description": "Short non-secret summary of the rotation outcome.",
+            },
+            "verify_relogin": {
+                "type": "boolean",
+                "description": "Verify username + pending_password in a clean browser context before committing (defaults to true).",
+            },
+        },
+        required=["session_id", "success"],
+        read_only=False,
+        open_world=True,
+    ),
+]
+
+
+@dataclass
+class ActiveRotationSession:
+    session_id: str
+    handle: str
+    browser: BlindBrowserSession
+    policy: PasswordPolicy
+    verify_hibp: bool = False
+    regeneration_count: int = 0
+    steps: int = 0
+    started_at: str = field(default_factory=utc_now_iso)
+
+
+class VaultSentinelMCPServer:
+    """Zero-knowledge MCP JSON-RPC 2.0 server backed by SecretBroker & Playwright."""
+
+    def __init__(
+        self,
+        broker: SecretBroker,
+        *,
+        headless: bool = True,
+        default_hibp_enabled: bool = True,
+        alerts_dir: Optional[str | pathlib.Path] = None,
+        hygiene: Optional[PasswordHygieneAuditor] = None,
+    ) -> None:
+        self.broker = broker
+        self.headless = headless
+        self.default_hibp_enabled = default_hibp_enabled
+        self.alerts_dir = pathlib.Path(alerts_dir) if alerts_dir else None
+        self.hygiene = hygiene or PasswordHygieneAuditor()
+        self._sessions: dict[str, ActiveRotationSession] = {}
+        self._handle_to_session: dict[str, str] = {}
+        self._tool_names = {t["name"] for t in MCP_TOOL_DEFINITIONS}
+
+    @property
+    def active_session_ids(self) -> list[str]:
+        return list(self._sessions.keys())
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return list(MCP_TOOL_DEFINITIONS)
+
+    def _get_session(self, session_id: str) -> ActiveRotationSession:
+        sid = str(session_id or "").strip()
+        session = self._sessions.get(sid)
+        if session is None:
+            raise ValueError(f"Unknown or closed rotation session_id '{sid}'.")
+        return session
+
+    async def _close_session(self, session_id: str, *, abort_reason: Optional[str] = None) -> None:
+        session = self._sessions.pop(session_id, None)
+        if session is None:
+            return
+        if self._handle_to_session.get(session.handle) == session_id:
+            self._handle_to_session.pop(session.handle, None)
+        try:
+            await session.browser.__aexit__(None, None, None)
+        except Exception:
+            pass
+        if abort_reason is not None:
+            try:
+                self.broker.abort_rotation(session.handle, reason=abort_reason)
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        """Abort any uncommitted active sessions and cleanly shut down Playwright."""
+        for sid in list(self._sessions.keys()):
+            await self._close_session(sid, abort_reason="mcp_server_shutdown")
+
+    async def call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], bool]:
+        """Execute a blind MCP tool and return (sanitized_payload, is_error)."""
+        args = arguments if isinstance(arguments, dict) else {}
+        try:
+            payload = await self._dispatch_tool(name, args)
+            scrubbed = self.broker.sanitize_for_llm(payload, context=f"mcp.tool:{name}")
+            return (scrubbed if isinstance(scrubbed, dict) else {"result": scrubbed}), False
+        except (DomainPinningError, SecretLeakDetectedError) as sec_exc:
+            safe_msg = str(
+                self.broker.sanitize_for_llm(
+                    f"{type(sec_exc).__name__}: {sec_exc}",
+                    context=f"mcp.security_error:{name}",
+                )
+            )
+            return {"error": safe_msg, "error_type": type(sec_exc).__name__}, True
+        except Exception as exc:
+            safe_msg = str(
+                self.broker.sanitize_for_llm(
+                    f"{type(exc).__name__}: {exc}",
+                    context=f"mcp.error:{name}",
+                )
+            )
+            return {"error": safe_msg, "error_type": type(exc).__name__}, True
+
+    async def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "vault_list":
+            filt = str(args.get("filter") or "all").lower()
+            all_views = self.broker.list_credentials()
+            health_score = compute_vault_health_score(all_views)
+            if filt == "compromised":
+                views = [v for v in all_views if v.compromised]
+            elif filt == "hygiene":
+                views = [v for v in all_views if v.hygiene_issues]
+            elif filt == "at_risk":
+                views = [v for v in all_views if v.compromised or v.hygiene_issues]
+            elif filt == "pending":
+                views = [v for v in all_views if v.has_pending_rotation]
+            elif filt == "healthy":
+                views = [v for v in all_views if not v.compromised and not v.hygiene_issues]
+            else:
+                views = all_views
+            views.sort(key=lambda v: (not v.compromised, -v.breach_count, v.site_name.lower()))
+            return {
+                "filter": filt,
+                "health_score": health_score,
+                "total_credentials": len(all_views),
+                "returned_count": len(views),
+                "credentials": [v.model_dump() for v in views],
+            }
+
+        if name == "vault_get":
+            handle = str(args["handle"])
+            view = self.broker.get_credential_view(handle)
+            risk = score_credential_risk(view)
+            return {
+                "credential": view.model_dump(),
+                "risk": risk.model_dump(),
+            }
+
+        if name == "vault_scan":
+            hibp_enabled = (
+                bool(args["hibp_enabled"])
+                if "hibp_enabled" in args and args["hibp_enabled"] is not None
+                else self.default_hibp_enabled
+            )
+            daemon = SentinelDaemon(
+                self.broker,
+                hygiene=self.hygiene,
+                alerts_dir=self.alerts_dir,
+                hibp_enabled=hibp_enabled,
+            )
+            report = await asyncio.to_thread(daemon.run_once)
+            views = self.broker.list_credentials()
+            return {
+                "scan_report": report.model_dump(),
+                "health_score": compute_vault_health_score(views),
+            }
+
+        if name == "vault_plan":
+            min_sev_raw = str(args.get("min_severity") or "medium").lower()
+            if min_sev_raw not in ("critical", "high", "medium", "low"):
+                raise ValueError(f"Unsupported min_severity '{min_sev_raw}'.")
+            min_sev: SeverityLevel = min_sev_raw  # type: ignore[assignment]
+            include_healthy = bool(args.get("include_healthy", False))
+            orchestrator = RemediationOrchestrator(
+                self.broker,
+                lambda: DeterministicRuleProvider(),
+                hygiene=self.hygiene,
+            )
+            plan = orchestrator.plan_remediation(
+                min_severity=min_sev,
+                include_healthy=include_healthy,
+            )
+            return plan.model_dump()
+
+        if name == "audit_verify":
+            limit = int(args.get("limit", 20))
+            limit = max(0, min(limit, 200))
+            valid, errors = self.broker.audit_log.verify_chain()
+            events = self.broker.audit_log.recent(limit=limit) if limit > 0 else []
+            return {
+                "valid": valid,
+                "errors": errors,
+                "recent_events": events,
+            }
+
+        if name == "rotation_start":
+            handle = str(args["handle"])
+            if handle in self._handle_to_session:
+                existing_sid = self._handle_to_session[handle]
+                raise ValueError(
+                    f"Rotation session '{existing_sid}' is already active for handle {handle}. "
+                    "Finish or abort it before starting another."
+                )
+
+            view = self.broker.get_credential_view(handle)
+            policy = PasswordPolicy(
+                length=int(args.get("length", 24)),
+                include_symbols=bool(args.get("include_symbols", True)),
+            )
+            verify_hibp = bool(args.get("verify_hibp", False))
+            dry_run = bool(args.get("dry_run", False))
+            target_url = view.login_url or (view.change_password_url or "")
+
+            self.broker.assert_url_allowed(handle, target_url)
+            prep = self.broker.prepare_rotation(handle, policy, verify_hibp=verify_hibp)
+
+            if dry_run:
+                self.broker.abort_rotation(handle, reason="mcp_dry_run")
+                self.broker.audit_log.log_event(
+                    "rotation.dry_run",
+                    handle=handle,
+                    details={"target_url": target_url, "via": "mcp"},
+                )
+                return {
+                    "status": "dry_run",
+                    "handle": handle,
+                    "credential": view.model_dump(),
+                    "policy": policy.model_dump(),
+                    "prepared": prep,
+                    "message": f"Dry-run validated domain pinning and candidate generation for {handle}.",
+                }
+
+            browser = BlindBrowserSession(self.broker, headless=self.headless)
+            started_browser = False
+            try:
+                await browser.__aenter__()
+                started_browser = True
+                initial_page = await browser.navigate(target_url, handle)
+            except Exception as exc:
+                if started_browser:
+                    try:
+                        await browser.__aexit__(type(exc), exc, exc.__traceback__)
+                    except Exception:
+                        pass
+                self.broker.abort_rotation(handle, reason=f"mcp_start_failed:{type(exc).__name__}")
+                raise
+
+            session_id = f"rot_{secrets.token_hex(6)}"
+            self._sessions[session_id] = ActiveRotationSession(
+                session_id=session_id,
+                handle=handle,
+                browser=browser,
+                policy=policy,
+                verify_hibp=verify_hibp,
+            )
+            self._handle_to_session[handle] = session_id
+            self.broker.audit_log.log_event(
+                "mcp.rotation_started",
+                handle=handle,
+                details={"session_id": session_id, "headless": self.headless},
+            )
+            return {
+                "session_id": session_id,
+                "status": "active",
+                "credential": view.model_dump(),
+                "policy": policy.model_dump(),
+                "prepared": prep,
+                "page": initial_page,
+            }
+
+        if name == "browser_inspect":
+            session = self._get_session(str(args["session_id"]))
+            # Re-verify domain pinning even after manual user interactions (e.g. post-MFA redirects).
+            self.broker.assert_url_allowed(session.handle, session.browser.page.url)
+            page = await session.browser.inspect_page(handle=session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_navigate":
+            session = self._get_session(str(args["session_id"]))
+            session.steps += 1
+            page = await session.browser.navigate(str(args["url"]), session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_fill_secret":
+            session = self._get_session(str(args["session_id"]))
+            slot_raw = str(args["slot"])
+            if slot_raw not in ("username", "current_password", "pending_password"):
+                raise ValueError(f"Unsupported secret slot '{slot_raw}'.")
+            slot: Literal["username", "current_password", "pending_password"] = slot_raw  # type: ignore[assignment]
+            session.steps += 1
+            res = await session.browser.fill_secret(str(args["selector"]), session.handle, slot)
+            return {"session_id": session.session_id, "handle": session.handle, **res}
+
+        if name == "browser_click":
+            session = self._get_session(str(args["session_id"]))
+            session.steps += 1
+            page = await session.browser.click(str(args["selector"]), handle=session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_dismiss_overlays":
+            session = self._get_session(str(args["session_id"]))
+            session.steps += 1
+            page = await session.browser.dismiss_overlays(handle=session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_probe_well_known":
+            session = self._get_session(str(args["session_id"]))
+            session.steps += 1
+            page = await session.browser.probe_well_known_change_password(session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_press_key":
+            session = self._get_session(str(args["session_id"]))
+            session.steps += 1
+            page = await session.browser.press_key(str(args["key"]), handle=session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_scroll":
+            session = self._get_session(str(args["session_id"]))
+            direction: Literal["down", "up"] = (
+                "up" if str(args.get("direction", "down")).lower() == "up" else "down"
+            )
+            session.steps += 1
+            page = await session.browser.scroll(direction, handle=session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "browser_wait":
+            session = self._get_session(str(args["session_id"]))
+            timeout_ms = int(args.get("timeout_ms", 2000))
+            page = await session.browser.wait_for_change(timeout_ms, handle=session.handle)
+            return {"session_id": session.session_id, "handle": session.handle, "page": page}
+
+        if name == "rotation_regenerate_candidate":
+            session = self._get_session(str(args["session_id"]))
+            if session.regeneration_count >= MAX_REGENERATIONS_PER_SESSION:
+                raise ValueError(
+                    f"Maximum adaptive candidate regenerations ({MAX_REGENERATIONS_PER_SESSION}) reached for this session."
+                )
+            session.regeneration_count += 1
+            new_policy = PasswordPolicy(
+                length=int(args["length"]),
+                include_symbols=bool(args["include_symbols"]),
+                exclude_ambiguous=session.policy.exclude_ambiguous,
+                allowed_symbols=args.get("allowed_symbols"),
+            )
+            res = self.broker.regenerate_candidate(
+                session.handle,
+                new_policy,
+                reason=str(args.get("reason") or "mcp_site_policy_adaptation"),
+                verify_hibp=session.verify_hibp,
+            )
+            session.policy = new_policy
+            return {
+                "session_id": session.session_id,
+                "regeneration_count": session.regeneration_count,
+                "allowed_symbols": new_policy.allowed_symbols,
+                **res,
+            }
+
+        if name == "rotation_finish":
+            session = self._get_session(str(args["session_id"]))
+            success = bool(args.get("success", False))
+            summary = str(args.get("summary") or "")
+            verify_relogin = bool(args.get("verify_relogin", True))
+            handle = session.handle
+            steps_taken = session.steps
+
+            try:
+                if success:
+                    view = self.broker.get_credential_view(handle)
+                    relogin_ok = True
+                    if verify_relogin:
+                        relogin_ok = await verify_relogin_with_pending(
+                            self.broker,
+                            session.browser,
+                            handle,
+                            view.login_url,
+                        )
+                    if relogin_ok:
+                        committed_view = self.broker.commit_rotation(handle)
+                        self.hygiene.audit_vault(self.broker.vault)
+                        views_after = self.broker.list_credentials()
+                        return {
+                            "session_id": session.session_id,
+                            "handle": handle,
+                            "status": "rotated",
+                            "steps_taken": steps_taken,
+                            "verified_relogin": verify_relogin,
+                            "health_score_after": compute_vault_health_score(views_after),
+                            "credential": committed_view.model_dump(),
+                            "message": summary or "Password rotated and verified.",
+                        }
+                    self.broker.abort_rotation(handle, reason="relogin_verification_failed")
+                    return {
+                        "session_id": session.session_id,
+                        "handle": handle,
+                        "status": "aborted",
+                        "steps_taken": steps_taken,
+                        "verified_relogin": False,
+                        "message": "Re-login verification with candidate password failed; previous password preserved.",
+                    }
+
+                self.broker.abort_rotation(handle, reason="mcp_agent_aborted")
+                return {
+                    "session_id": session.session_id,
+                    "handle": handle,
+                    "status": "aborted",
+                    "steps_taken": steps_taken,
+                    "verified_relogin": False,
+                    "message": summary or "Rotation aborted; previous password preserved.",
+                }
+            finally:
+                await self._close_session(session.session_id, abort_reason=None)
+
+        raise KeyError(f"Unknown MCP tool: {name}")
+
+    def _error_response(self, req_id: Any, code: int, message: str) -> dict[str, Any]:
+        safe_msg = str(self.broker.sanitize_for_llm(message, context="mcp.rpc_error"))
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": code, "message": safe_msg},
+        }
+
+    async def handle_message(self, message: Any) -> Optional[dict[str, Any]]:
+        """Process one decoded JSON-RPC 2.0 request/notification dict."""
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            return self._error_response(None, -32600, "Invalid Request: expected JSON-RPC 2.0 object.")
+
+        has_id = "id" in message
+        req_id = message.get("id")
+        method = message.get("method")
+        if not isinstance(method, str) or not method:
+            if not has_id:
+                return None
+            return self._error_response(req_id, -32600, "Invalid Request: missing method.")
+
+        # JSON-RPC notifications have no id and MUST NOT receive a response.
+        if not has_id:
+            return None
+
+        params = message.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return self._error_response(req_id, -32602, "Invalid params: expected JSON object.")
+
+        if method == "initialize":
+            client_version = str(params.get("protocolVersion") or "")
+            negotiated = (
+                client_version
+                if client_version in SUPPORTED_PROTOCOL_VERSIONS
+                else DEFAULT_PROTOCOL_VERSION
+            )
+            client_name = ""
+            client_info = params.get("clientInfo")
+            if isinstance(client_info, dict):
+                client_name = str(client_info.get("name", ""))[:80]
+            self.broker.audit_log.log_event(
+                "mcp.client_initialized",
+                details={"protocol_version": negotiated, "client_name": client_name},
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": "vault-sentinel",
+                        "version": __version__,
+                    },
+                    "instructions": MCP_SERVER_INSTRUCTIONS,
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": self.list_tools()},
+            }
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or tool_name not in self._tool_names:
+                return self._error_response(req_id, -32602, f"Unknown tool: {tool_name}")
+            raw_args = params.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                return self._error_response(req_id, -32602, "Tool 'arguments' must be a JSON object.")
+            payload, is_error = await self.call_tool(tool_name, raw_args or {})
+            text = json.dumps(payload, ensure_ascii=True, indent=2)
+            # Final defense-in-depth scrub before crossing stdout to the MCP client.
+            safe_text = str(self.broker.sanitize_for_llm(text, context=f"mcp.stdout:{tool_name}"))
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": safe_text}],
+                    "isError": is_error,
+                },
+            }
+
+        return self._error_response(req_id, -32601, f"Method not found: {method}")
+
+    async def serve_stdio(
+        self,
+        stdin: Optional[TextIO] = None,
+        stdout: Optional[TextIO] = None,
+    ) -> None:
+        """Serve newline-delimited JSON-RPC 2.0 MCP messages over stdio."""
+        in_stream = stdin or sys.stdin
+        out_stream = stdout or sys.stdout
+        self.broker.audit_log.log_event(
+            "mcp.server_started",
+            details={"headless": self.headless, "hibp_enabled": self.default_hibp_enabled},
+        )
+        try:
+            while True:
+                raw_line = await asyncio.to_thread(in_stream.readline)
+                if raw_line == "":
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    resp = self._error_response(None, -32700, f"Parse error: {exc}")
+                else:
+                    resp = await self.handle_message(msg)
+
+                if resp is not None:
+                    safe_resp = self.broker.sanitize_for_llm(resp, context="mcp.response")
+                    out_stream.write(json.dumps(safe_resp, ensure_ascii=True, separators=(",", ":")) + "\n")
+                    out_stream.flush()
+        finally:
+            await self.close()
+            self.broker.audit_log.log_event("mcp.server_stopped", details={})
+
+
+def generate_mcp_client_config(
+    *,
+    vault_path: str,
+    audit_log: str,
+    passphrase_env: str = "VAULT_SENTINEL_PASSPHRASE",
+    passphrase_file: Optional[str] = None,
+    headed: bool = True,
+    command: Optional[str] = None,
+    no_hibp: bool = False,
+    alerts_dir: Optional[str] = None,
+) -> dict[str, Any]:
+    """Generate a ready-to-paste MCP client config snippet for Antigravity / Gemini CLI."""
+    exe = command or shutil.which("vault-sentinel") or str(pathlib.Path(sys.executable).parent / "vault-sentinel")
+    args = [
+        "mcp",
+        "--vault",
+        str(vault_path),
+        "--audit-log",
+        str(audit_log),
+    ]
+    if passphrase_file:
+        args.extend(["--passphrase-file", str(passphrase_file)])
+    else:
+        args.extend(["--passphrase-env", passphrase_env])
+
+    args.append("--headed" if headed else "--headless")
+    if no_hibp:
+        args.append("--no-hibp")
+    if alerts_dir:
+        args.extend(["--alerts-dir", str(alerts_dir)])
+
+    server_entry: dict[str, Any] = {
+        "command": exe,
+        "args": args,
+    }
+    if not passphrase_file:
+        server_entry["env"] = {
+            passphrase_env: "${" + passphrase_env + "}",
+        }
+
+    return {
+        "mcpServers": {
+            "vault-sentinel": server_entry,
+        }
+    }

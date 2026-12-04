@@ -180,6 +180,75 @@ BLIND_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+async def verify_relogin_with_pending(
+    broker: SecretBroker,
+    browser: BlindBrowserSession,
+    handle: str,
+    login_url: str,
+) -> bool:
+    """Verify in a fresh browser context that username + pending_password succeed."""
+    ctx, page = await browser.new_clean_page()
+    try:
+        page_summary = await browser.navigate(login_url, handle, target_page=page)
+        if page_summary.get("overlay_detected"):
+            page_summary = await browser.dismiss_overlays(handle=handle, target_page=page)
+        inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
+        pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
+        user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
+
+        # Support two-step login pages during re-login verification
+        if pw_inp is None and user_inp is not None:
+            await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
+            step1_submit = None
+            for act in page_summary.get("actions", []):
+                txt = str(act.get("text", "")).lower()
+                if act.get("type") == "submit" or (
+                    act.get("tag") == "button"
+                    and any(w in txt for w in ("next", "continue", "sign in", "log in", "submit"))
+                ):
+                    step1_submit = act["selector"]
+                    break
+            if not step1_submit:
+                return False
+            page_summary = await browser.click(step1_submit, handle=handle, target_page=page)
+            inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
+            pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
+            user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
+
+        if pw_inp is None:
+            return False
+
+        if user_inp is not None and not user_inp.get("has_value"):
+            await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
+        await browser.fill_secret(pw_inp["selector"], handle, "pending_password", target_page=page)
+
+        submit_sel = None
+        for act in page_summary.get("actions", []):
+            if act.get("type") == "submit" or act.get("tag") == "button":
+                submit_sel = act["selector"]
+                break
+        if not submit_sel:
+            return False
+
+        after = await browser.click(submit_sel, handle=handle, target_page=page)
+        notices = " ".join(after.get("notices", [])).lower()
+        if any(bad in notices for bad in ("invalid credentials", "incorrect password", "login failed", "wrong password")):
+            return False
+        # If the page moved off the login URL or no longer has a login password input, login succeeded.
+        has_login_pw = any(i.get("type") == "password" for i in after.get("inputs", []))
+        moved = after.get("url", "").rstrip("/") != login_url.rstrip("/")
+        if moved or not has_login_pw:
+            broker.audit_log.log_event(
+                "rotation.relogin_verified",
+                handle=handle,
+                details={"url": after.get("url", "")},
+            )
+            return True
+        return False
+    finally:
+        await ctx.close()
+
+
 class BlindRotationAgent:
     """Coordinates SecretBroker, BlindBrowserSession, and an LLMProvider."""
 
@@ -226,66 +295,7 @@ class BlindRotationAgent:
         login_url: str,
     ) -> bool:
         """Verify in a fresh browser context that username + pending_password succeed."""
-        ctx, page = await browser.new_clean_page()
-        try:
-            page_summary = await browser.navigate(login_url, handle, target_page=page)
-            if page_summary.get("overlay_detected"):
-                page_summary = await browser.dismiss_overlays(handle=handle, target_page=page)
-            inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
-            pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
-            user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
-
-            # Support two-step login pages during re-login verification
-            if pw_inp is None and user_inp is not None:
-                await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
-                step1_submit = None
-                for act in page_summary.get("actions", []):
-                    txt = str(act.get("text", "")).lower()
-                    if act.get("type") == "submit" or (
-                        act.get("tag") == "button"
-                        and any(w in txt for w in ("next", "continue", "sign in", "log in", "submit"))
-                    ):
-                        step1_submit = act["selector"]
-                        break
-                if not step1_submit:
-                    return False
-                page_summary = await browser.click(step1_submit, handle=handle, target_page=page)
-                inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
-                pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
-                user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
-
-            if pw_inp is None:
-                return False
-
-            if user_inp is not None and not user_inp.get("has_value"):
-                await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
-            await browser.fill_secret(pw_inp["selector"], handle, "pending_password", target_page=page)
-
-            submit_sel = None
-            for act in page_summary.get("actions", []):
-                if act.get("type") == "submit" or act.get("tag") == "button":
-                    submit_sel = act["selector"]
-                    break
-            if not submit_sel:
-                return False
-
-            after = await browser.click(submit_sel, handle=handle, target_page=page)
-            notices = " ".join(after.get("notices", [])).lower()
-            if any(bad in notices for bad in ("invalid credentials", "incorrect password", "login failed", "wrong password")):
-                return False
-            # If the page moved off the login URL or no longer has a login password input, login succeeded.
-            has_login_pw = any(i.get("type") == "password" for i in after.get("inputs", []))
-            moved = after.get("url", "").rstrip("/") != login_url.rstrip("/")
-            if moved or not has_login_pw:
-                self.broker.audit_log.log_event(
-                    "rotation.relogin_verified",
-                    handle=handle,
-                    details={"url": after.get("url", "")},
-                )
-                return True
-            return False
-        finally:
-            await ctx.close()
+        return await verify_relogin_with_pending(self.broker, browser, handle, login_url)
 
     async def rotate_credential(
         self,

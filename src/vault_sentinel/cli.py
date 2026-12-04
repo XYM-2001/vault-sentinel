@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import pathlib
+import stat
 from typing import Any, Callable, Optional, TypeVar
 
 import click
@@ -23,6 +24,7 @@ from .llm.deterministic import DeterministicRuleProvider
 from .llm.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider
 from .llm.hybrid import HybridLLMProvider
 from .llm.local_openai import OpenAICompatibleProvider
+from .mcp_server import VaultSentinelMCPServer, generate_mcp_client_config
 from .models import (
     HitlPrompt,
     PasswordPolicy,
@@ -946,8 +948,116 @@ def status_cmd(
     click.echo(f"Audit log        : {audit_path} ({audit_state})")
     click.echo(f"Playwright       : {'ready' if playwright_ready else 'missing'}")
     click.echo(
-        f"Gemini API key   : {'configured' if payload['gemini_api_key_configured'] else 'not set (deterministic/local ready)'}"
+        f"Gemini API key   : {'configured' if payload['gemini_api_key_configured'] else 'not set (MCP/deterministic/local ready)'}"
     )
+
+
+def _resolve_mcp_passphrase(
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+) -> str:
+    """Resolve vault passphrase non-interactively without touching stdio JSON-RPC."""
+    if passphrase_file:
+        p = pathlib.Path(passphrase_file).expanduser()
+        if not p.exists():
+            raise click.ClickException(f"Passphrase file not found: {p}")
+        try:
+            mode = stat.S_IMODE(p.stat().st_mode)
+            if mode & 0o077:
+                click.echo(
+                    f"Warning: passphrase file {p} has overly permissive mode {oct(mode)}; recommend chmod 600.",
+                    err=True,
+                )
+        except OSError:
+            pass
+        val = p.read_text(encoding="utf-8").rstrip("\r\n")
+        if not val:
+            raise click.ClickException(f"Passphrase file is empty: {p}")
+        return val
+
+    env_name = passphrase_env or "VAULT_SENTINEL_PASSPHRASE"
+    val = os.environ.get(env_name, "")
+    if val:
+        return val
+    raise click.ClickException(
+        f"MCP stdio server cannot prompt on stdin. Set environment variable {env_name} "
+        "or pass --passphrase-file <path> (chmod 600)."
+    )
+
+
+@main.command("mcp")
+@click.option("--vault", default=_default_vault, show_default=True, help="Path to encrypted vault file.")
+@click.option("--audit-log", default=_default_audit, show_default=True, help="Path to audit JSONL file.")
+@click.option(
+    "--passphrase-env",
+    default="VAULT_SENTINEL_PASSPHRASE",
+    show_default=True,
+    help="Environment variable holding the vault master passphrase.",
+)
+@click.option(
+    "--passphrase-file",
+    default=None,
+    help="Optional chmod-600 file holding the vault master passphrase.",
+)
+@click.option("--alerts-dir", default=None, help="Optional directory of exported .eml / .mbox alerts.")
+@click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup by default in vault_scan.")
+@click.option("--headless/--headed", default=False, show_default=True, help="Run Playwright headed (recommended for 2FA/CAPTCHA) or headless.")
+@_handle_cli_errors
+def mcp_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: str,
+    passphrase_file: Optional[str],
+    alerts_dir: Optional[str],
+    no_hibp: bool,
+    headless: bool,
+) -> None:
+    """Run the zero-knowledge MCP stdio server for Antigravity (agy) and MCP clients."""
+    passphrase = _resolve_mcp_passphrase(passphrase_env, passphrase_file)
+    firewall = RedactionFirewall()
+    audit = TamperEvidentAuditLog(audit_log, firewall=firewall)
+    enc_vault = LocalEncryptedVault.open(vault, passphrase, firewall=firewall)
+    broker = SecretBroker(enc_vault, firewall, audit)
+    server = VaultSentinelMCPServer(
+        broker,
+        headless=headless,
+        default_hibp_enabled=not no_hibp,
+        alerts_dir=alerts_dir,
+    )
+    try:
+        asyncio.run(server.serve_stdio())
+    finally:
+        enc_vault.lock()
+
+
+@main.command("mcp-config")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default="VAULT_SENTINEL_PASSPHRASE", show_default=True)
+@click.option("--passphrase-file", default=None, help="Use a chmod-600 passphrase file instead of env.")
+@click.option("--headed/--headless", default=True, show_default=True)
+@click.option("--no-hibp", is_flag=True)
+@click.option("--alerts-dir", default=None)
+def mcp_config_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: str,
+    passphrase_file: Optional[str],
+    headed: bool,
+    no_hibp: bool,
+    alerts_dir: Optional[str],
+) -> None:
+    """Print ready-to-paste MCP client JSON configuration for Antigravity / Gemini CLI."""
+    cfg = generate_mcp_client_config(
+        vault_path=vault,
+        audit_log=audit_log,
+        passphrase_env=passphrase_env,
+        passphrase_file=passphrase_file,
+        headed=headed,
+        no_hibp=no_hibp,
+        alerts_dir=alerts_dir,
+    )
+    click.echo(json.dumps(cfg, indent=2))
 
 
 @main.command("systemd-unit")
