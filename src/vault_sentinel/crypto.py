@@ -130,10 +130,11 @@ def generate_secure_password(
     length: int = 24,
     include_symbols: bool = True,
     exclude_ambiguous: bool = True,
+    allowed_symbols: str | None = None,
 ) -> str:
     """Generate a CSPRNG password guaranteeing character-class diversity."""
-    if length < 12:
-        raise ValueError("Password length must be at least 12 characters.")
+    if length < 8:
+        raise ValueError("Password length must be at least 8 characters.")
 
     lowers = _LOWERCASE if exclude_ambiguous else _LOWERCASE_FULL
     uppers = _UPPERCASE if exclude_ambiguous else _UPPERCASE_FULL
@@ -141,7 +142,14 @@ def generate_secure_password(
 
     pools = [lowers, uppers, digits]
     if include_symbols:
-        pools.append(_SYMBOLS)
+        sym_pool = _SYMBOLS
+        if allowed_symbols is not None:
+            cleaned_syms = "".join(
+                dict.fromkeys(ch for ch in allowed_symbols if not ch.isalnum() and not ch.isspace())
+            )
+            if cleaned_syms:
+                sym_pool = cleaned_syms
+        pools.append(sym_pool)
 
     chars = [secrets.choice(pool) for pool in pools]
     combined = "".join(pools)

@@ -7,13 +7,17 @@ import pathlib
 import secrets
 from typing import Any, Awaitable, Callable, Literal, Optional
 
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+from urllib.parse import urlparse
 
-from ..broker import SecretBroker
+from playwright.async_api import Browser, BrowserContext, Frame, Page, Playwright, async_playwright
+
+from ..broker import SecretBroker, is_url_allowed
 from ..models import HitlPrompt
 
 
 HitlHandler = Callable[[HitlPrompt], Awaitable[str]]
+
+_ALLOWED_KEYS = {"Enter", "Escape", "Tab", "Space", "ArrowDown", "ArrowUp"}
 
 _INSPECT_JS = """
 () => {
@@ -89,6 +93,20 @@ _INSPECT_JS = """
     if (parentLabel) return clean(parentLabel.innerText);
     return clean(el.getAttribute('aria-label') || '');
   };
+  const describedByText = (el) => {
+    const ids = (el.getAttribute('aria-describedby') || '').split(/\\s+/).filter(Boolean);
+    const chunks = [];
+    for (const id of ids) {
+      const node = document.getElementById(id);
+      if (node && isVisible(node)) chunks.push(clean(node.innerText));
+    }
+    return chunks.join(' ').slice(0, 140);
+  };
+  const parsePosInt = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = parseInt(val, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
 
   const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
     .filter(isVisible)
@@ -103,6 +121,10 @@ _INSPECT_JS = """
         label: labelFor(el).slice(0, 80),
         placeholder: (el.getAttribute('placeholder') || '').slice(0, 80),
         autocomplete: el.getAttribute('autocomplete') || '',
+        maxlength: parsePosInt(el.getAttribute('maxlength')),
+        minlength: parsePosInt(el.getAttribute('minlength')),
+        required: Boolean(el.required),
+        describedby: describedByText(el),
         has_value: Boolean(el.value && el.value.length > 0),
         disabled: Boolean(el.disabled),
       };
@@ -131,6 +153,18 @@ _INSPECT_JS = """
     .slice(0, 20)
     .map((t) => t.slice(0, 180));
 
+  const hints = Array.from(
+    document.querySelectorAll('form li, small, .hint, .help-text, .requirements, .password-rules, [role="status"]')
+  ).filter(isVisible)
+    .map((el) => clean(el.innerText))
+    .filter((t) => t.length > 0)
+    .slice(0, 12)
+    .map((t) => t.slice(0, 140));
+
+  const overlayDetected = Array.from(
+    document.querySelectorAll('[role="dialog"], .cookie-banner, .consent-banner, [id*="cookie"], [class*="cookie"], [class*="consent"]')
+  ).some(isVisible);
+
   const captchaDetected = Boolean(
     document.querySelector(
       'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .g-recaptcha, .h-captcha, [data-captcha]'
@@ -141,10 +175,41 @@ _INSPECT_JS = """
     url: window.location.href,
     title: clean(document.title).slice(0, 120),
     notices,
+    hints,
     inputs,
     actions,
+    overlay_detected: overlayDetected,
     captcha_detected: captchaDetected,
   };
+}
+"""
+
+_DISMISS_OVERLAY_JS = """
+() => {
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    return el.getClientRects().length > 0;
+  };
+  const containers = Array.from(
+    document.querySelectorAll('[role="dialog"], .cookie-banner, .consent-banner, [id*="cookie"], [class*="cookie"], [class*="consent"]')
+  ).filter(isVisible);
+  const dismissWords = ['accept all', 'accept', 'reject all', 'got it', 'dismiss', 'close', 'i agree', 'allow all', 'ok'];
+  for (const box of containers) {
+    // Never touch dialogs that contain password inputs (those could be auth modals)
+    if (box.querySelector('input[type="password"]')) continue;
+    const buttons = Array.from(box.querySelectorAll('button, [role="button"], input[type="button"]')).filter(isVisible);
+    for (const btn of buttons) {
+      const txt = clean(btn.innerText || btn.value || btn.getAttribute('aria-label') || '');
+      if (dismissWords.some((w) => txt === w || txt.includes(w))) {
+        btn.click();
+        return { dismissed: true, button_text: txt.slice(0, 40) };
+      }
+    }
+  }
+  return { dismissed: false, button_text: '' };
 }
 """
 
@@ -201,6 +266,41 @@ class BlindBrowserSession:
         page = await ctx.new_page()
         return ctx, page
 
+    def _pinned_child_frames(self, pg: Page, handle: Optional[str]) -> list[Frame]:
+        if handle is None:
+            return []
+        try:
+            view = self.broker.get_credential_view(handle)
+        except Exception:
+            return []
+        frames: list[Frame] = []
+        for fr in pg.frames:
+            if fr == pg.main_frame:
+                continue
+            if fr.url and is_url_allowed(
+                fr.url,
+                view.allowed_domains,
+                allow_localhost=self.broker.allow_localhost,
+            ):
+                frames.append(fr)
+        return frames
+
+    async def _find_frame_for_selector(
+        self,
+        pg: Page,
+        selector: str,
+        handle: Optional[str],
+    ) -> Frame:
+        if await pg.main_frame.locator(selector).count() > 0:
+            return pg.main_frame
+        for fr in self._pinned_child_frames(pg, handle):
+            try:
+                if await fr.locator(selector).count() > 0:
+                    return fr
+            except Exception:
+                continue
+        return pg.main_frame
+
     @staticmethod
     def detect_hitl_blockers(page_summary: dict[str, Any]) -> Optional[str]:
         if page_summary.get("captcha_detected"):
@@ -235,9 +335,31 @@ class BlindBrowserSession:
 
         return None
 
-    async def inspect_page(self, *, target_page: Optional[Page] = None) -> dict[str, Any]:
+    async def inspect_page(
+        self,
+        *,
+        handle: Optional[str] = None,
+        target_page: Optional[Page] = None,
+    ) -> dict[str, Any]:
         pg = target_page or self.page
         raw_summary = await pg.evaluate(_INSPECT_JS)
+
+        # If main frame has no password inputs, inspect any pinned same-domain child iframes
+        main_has_pw = any(i.get("type") == "password" for i in raw_summary.get("inputs", []))
+        if not main_has_pw and handle is not None:
+            for fr in self._pinned_child_frames(pg, handle):
+                try:
+                    fr_summary = await fr.evaluate(_INSPECT_JS)
+                except Exception:
+                    continue
+                if any(i.get("type") == "password" for i in fr_summary.get("inputs", [])):
+                    raw_summary["inputs"] = list(raw_summary.get("inputs", [])) + list(fr_summary.get("inputs", []))
+                    raw_summary["actions"] = list(fr_summary.get("actions", [])) + list(raw_summary.get("actions", []))
+                    raw_summary["notices"] = list(raw_summary.get("notices", [])) + list(fr_summary.get("notices", []))
+                    raw_summary["hints"] = list(raw_summary.get("hints", [])) + list(fr_summary.get("hints", []))
+                    raw_summary["iframe_active"] = True
+                    break
+
         sanitized = self.broker.sanitize_for_llm(raw_summary, context="browser.inspect_page")
         sanitized["hitl_blocker"] = self.detect_hitl_blockers(sanitized)
         return sanitized
@@ -259,7 +381,7 @@ class BlindBrowserSession:
             handle=handle,
             details={"url": pg.url},
         )
-        return await self.inspect_page(target_page=pg)
+        return await self.inspect_page(handle=handle, target_page=pg)
 
     async def click(
         self,
@@ -269,7 +391,8 @@ class BlindBrowserSession:
         target_page: Optional[Page] = None,
     ) -> dict[str, Any]:
         pg = target_page or self.page
-        await pg.locator(selector).first.click(timeout=5000)
+        frame = await self._find_frame_for_selector(pg, selector, handle)
+        await frame.locator(selector).first.click(timeout=5000)
         try:
             await pg.wait_for_load_state("domcontentloaded", timeout=5000)
         except Exception:
@@ -282,7 +405,7 @@ class BlindBrowserSession:
             handle=handle,
             details={"selector": selector, "url": pg.url},
         )
-        return await self.inspect_page(target_page=pg)
+        return await self.inspect_page(handle=handle, target_page=pg)
 
     async def fill_secret(
         self,
@@ -293,17 +416,130 @@ class BlindBrowserSession:
         target_page: Optional[Page] = None,
     ) -> dict[str, Any]:
         pg = target_page or self.page
-        secret_value = self.broker.resolve_secret_for_browser(handle, slot, pg.url)
-        await pg.locator(selector).first.fill(secret_value, timeout=5000)
+        frame = await self._find_frame_for_selector(pg, selector, handle)
+        # Enforce domain pinning against BOTH the top-level page URL and the actual target frame URL.
+        self.broker.assert_url_allowed(handle, pg.url)
+        secret_value = self.broker.resolve_secret_for_browser(handle, slot, frame.url)
+        await frame.locator(selector).first.fill(secret_value, timeout=5000)
         self.broker.audit_log.log_event(
             "browser.secret_filled",
             handle=handle,
-            details={"selector": selector, "slot": slot},
+            details={"selector": selector, "slot": slot, "in_iframe": frame != pg.main_frame},
         )
         return self.broker.sanitize_for_llm(
             {"filled": True, "selector": selector, "slot": slot, "url": pg.url},
             context="browser.fill_secret",
         )
+
+    async def press_key(
+        self,
+        key: str,
+        *,
+        handle: Optional[str] = None,
+        target_page: Optional[Page] = None,
+    ) -> dict[str, Any]:
+        if key not in _ALLOWED_KEYS:
+            raise ValueError(f"Unsupported key '{key}'. Allowed keys: {sorted(_ALLOWED_KEYS)}")
+        pg = target_page or self.page
+        await pg.keyboard.press(key)
+        try:
+            await pg.wait_for_load_state("domcontentloaded", timeout=3000)
+        except Exception:
+            pass
+        await pg.wait_for_timeout(150)
+        if handle is not None:
+            self.broker.assert_url_allowed(handle, pg.url)
+        self.broker.audit_log.log_event(
+            "browser.key_pressed",
+            handle=handle,
+            details={"key": key, "url": pg.url},
+        )
+        return await self.inspect_page(handle=handle, target_page=pg)
+
+    async def scroll(
+        self,
+        direction: Literal["down", "up"] = "down",
+        *,
+        handle: Optional[str] = None,
+        target_page: Optional[Page] = None,
+    ) -> dict[str, Any]:
+        pg = target_page or self.page
+        delta = 0.7 if direction == "down" else -0.7
+        await pg.evaluate(f"() => window.scrollBy(0, Math.round(window.innerHeight * {delta}))")
+        await pg.wait_for_timeout(120)
+        return await self.inspect_page(handle=handle, target_page=pg)
+
+    async def wait_for_change(
+        self,
+        timeout_ms: int = 2000,
+        *,
+        handle: Optional[str] = None,
+        target_page: Optional[Page] = None,
+    ) -> dict[str, Any]:
+        pg = target_page or self.page
+        bounded = max(100, min(int(timeout_ms), 8000))
+        try:
+            await pg.wait_for_load_state("networkidle", timeout=bounded)
+        except Exception:
+            await pg.wait_for_timeout(min(bounded, 500))
+        if handle is not None:
+            self.broker.assert_url_allowed(handle, pg.url)
+        return await self.inspect_page(handle=handle, target_page=pg)
+
+    async def dismiss_overlays(
+        self,
+        *,
+        handle: Optional[str] = None,
+        target_page: Optional[Page] = None,
+    ) -> dict[str, Any]:
+        pg = target_page or self.page
+        result = await pg.evaluate(_DISMISS_OVERLAY_JS)
+        if result.get("dismissed"):
+            await pg.wait_for_timeout(150)
+            self.broker.audit_log.log_event(
+                "browser.overlay_dismissed",
+                handle=handle,
+                details={"button_text": result.get("button_text", "")},
+            )
+        summary = await self.inspect_page(handle=handle, target_page=pg)
+        summary["overlay_dismissed"] = bool(result.get("dismissed"))
+        return summary
+
+    async def probe_well_known_change_password(
+        self,
+        handle: str,
+        *,
+        target_page: Optional[Page] = None,
+    ) -> dict[str, Any]:
+        """Probe W3C /.well-known/change-password on the current pinned origin."""
+        pg = target_page or self.page
+        previous_url = pg.url
+        parsed = urlparse(previous_url)
+        if not parsed.scheme or not parsed.netloc:
+            return {"found": False, "reason": "no_active_origin"}
+        well_known_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/change-password"
+        self.broker.assert_url_allowed(handle, well_known_url)
+
+        resp = await pg.goto(well_known_url, wait_until="domcontentloaded", timeout=10000)
+        status = resp.status if resp is not None else 0
+        self.broker.assert_url_allowed(handle, pg.url)
+        if status and status < 400:
+            self.broker.audit_log.log_event(
+                "browser.well_known_discovered",
+                handle=handle,
+                details={"url": pg.url, "status": status},
+            )
+            summary = await self.inspect_page(handle=handle, target_page=pg)
+            summary["well_known_found"] = True
+            return summary
+
+        # Restore previous page if /.well-known/change-password returned 404/error
+        if previous_url and previous_url.startswith(("http://", "https://")):
+            await pg.goto(previous_url, wait_until="domcontentloaded", timeout=10000)
+        summary = await self.inspect_page(handle=handle, target_page=pg)
+        summary["well_known_found"] = False
+        summary["well_known_status"] = status
+        return summary
 
     async def request_human_intervention(
         self,
@@ -345,7 +581,7 @@ class BlindBrowserSession:
         if lowered.startswith("otp:"):
             otp_code = response[4:].strip()
             self.broker.firewall.register(otp_code)
-            summary = await self.inspect_page()
+            summary = await self.inspect_page(handle=handle)
             for inp in summary.get("inputs", []):
                 meta = " ".join(
                     [
@@ -357,10 +593,12 @@ class BlindBrowserSession:
                     ]
                 ).lower()
                 if any(tok in meta for tok in ("otp", "mfa", "totp", "2fa", "code", "one-time-code")):
-                    await self.page.locator(inp["selector"]).first.fill(otp_code, timeout=5000)
+                    frame = await self._find_frame_for_selector(self.page, inp["selector"], handle)
+                    await frame.locator(inp["selector"]).first.fill(otp_code, timeout=5000)
                     for act in summary.get("actions", []):
                         if act.get("type") == "submit" or "verify" in act.get("text", "").lower() or "submit" in act.get("text", "").lower():
-                            await self.page.locator(act["selector"]).first.click(timeout=5000)
+                            act_frame = await self._find_frame_for_selector(self.page, act["selector"], handle)
+                            await act_frame.locator(act["selector"]).first.click(timeout=5000)
                             try:
                                 await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
                             except Exception:
@@ -375,5 +613,5 @@ class BlindBrowserSession:
             handle=handle,
             details={"request_id": prompt.request_id, "reason": reason},
         )
-        summary_after = await self.inspect_page()
+        summary_after = await self.inspect_page(handle=handle)
         return {"status": "resumed", "page": summary_after}

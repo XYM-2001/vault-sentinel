@@ -18,6 +18,10 @@ You receive only opaque credential handles (`cred_...`), masked usernames, allow
 and redacted page structure (`inspect_page` metadata).
 Use `fill_secret(selector, handle, slot)` with `slot` in {"username", "current_password", "pending_password"}
 to inject credentials directly inside the trusted browser boundary.
+If a cookie banner or non-auth modal blocks the form, call `dismiss_overlays`.
+If logged in without a known change-password URL, inspect security links or call `probe_well_known_change_password`.
+If the target site rejects the new password due to length or character restrictions, call `regenerate_candidate`
+with the adapted constraints (length, include_symbols, allowed_symbols) and retry the change-password form.
 If MFA/2FA or a CAPTCHA appears, you MUST call `request_human_intervention` immediately and never attempt to bypass it.
 Call `complete_rotation` once the page confirms the password has been updated (or `success=false` if blocked)."""
 
@@ -36,7 +40,7 @@ BLIND_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "inspect_page",
-        "description": "Inspect sanitized page notices, form input descriptors, and clickable actions.",
+        "description": "Inspect sanitized page notices, password hints, visible form descriptors, and clickable actions.",
         "parameters": {"type": "object", "properties": {}},
     },
     {
@@ -65,6 +69,78 @@ BLIND_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["selector", "handle", "slot"],
+        },
+    },
+    {
+        "name": "regenerate_candidate",
+        "description": "Adaptively regenerate the staged pending_password inside the vault to satisfy site length or character rules.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "handle": {"type": "string"},
+                "length": {"type": "integer", "minimum": 8, "maximum": 128},
+                "include_symbols": {"type": "boolean"},
+                "allowed_symbols": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["handle", "length", "include_symbols"],
+        },
+    },
+    {
+        "name": "dismiss_overlays",
+        "description": "Safely dismiss visible cookie banners or non-authentication modal overlays.",
+        "parameters": {
+            "type": "object",
+            "properties": {"handle": {"type": "string"}},
+            "required": ["handle"],
+        },
+    },
+    {
+        "name": "probe_well_known_change_password",
+        "description": "Probe the W3C /.well-known/change-password endpoint on the active pinned origin.",
+        "parameters": {
+            "type": "object",
+            "properties": {"handle": {"type": "string"}},
+            "required": ["handle"],
+        },
+    },
+    {
+        "name": "press_key",
+        "description": "Press a safe navigation/submission key (Enter, Escape, Tab, Space, ArrowDown, ArrowUp).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "enum": ["Enter", "Escape", "Tab", "Space", "ArrowDown", "ArrowUp"],
+                },
+                "handle": {"type": "string"},
+            },
+            "required": ["key", "handle"],
+        },
+    },
+    {
+        "name": "scroll",
+        "description": "Scroll the viewport up or down to reveal off-screen controls.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "enum": ["down", "up"]},
+                "handle": {"type": "string"},
+            },
+            "required": ["direction", "handle"],
+        },
+    },
+    {
+        "name": "wait_for_change",
+        "description": "Wait briefly for SPA/XHR state updates to settle and inspect the page.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 8000},
+                "handle": {"type": "string"},
+            },
+            "required": ["handle"],
         },
     },
     {
@@ -153,6 +229,8 @@ class BlindRotationAgent:
         ctx, page = await browser.new_clean_page()
         try:
             page_summary = await browser.navigate(login_url, handle, target_page=page)
+            if page_summary.get("overlay_detected"):
+                page_summary = await browser.dismiss_overlays(handle=handle, target_page=page)
             inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
             pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
             user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
@@ -214,17 +292,18 @@ class BlindRotationAgent:
         handle: str,
         *,
         policy: Optional[PasswordPolicy] = None,
-        max_steps: int = 15,
+        max_steps: int = 20,
         dry_run: bool = False,
         verify_relogin: bool = True,
         verify_hibp: bool = False,
         on_progress: Optional[Callable[[RotationProgressEvent], None]] = None,
     ) -> RotationResult:
         view = self.broker.get_credential_view(handle)
+        active_policy = policy or PasswordPolicy()
         target_url = view.login_url or (view.change_password_url or "")
         self._emit(on_progress, handle, "preparing", f"Checking domain pinning and policy for {view.site_name}", max_steps=max_steps)
         self.broker.assert_url_allowed(handle, target_url)
-        self.broker.prepare_rotation(handle, policy, verify_hibp=verify_hibp)
+        self.broker.prepare_rotation(handle, active_policy, verify_hibp=verify_hibp)
 
         if dry_run:
             self.broker.abort_rotation(handle, reason="dry_run")
@@ -243,6 +322,9 @@ class BlindRotationAgent:
             )
 
         steps_taken = 0
+        regeneration_count = 0
+        last_action_sig = ""
+        repeat_count = 0
         try:
             async with BlindBrowserSession(
                 self.broker,
@@ -258,6 +340,7 @@ class BlindRotationAgent:
                             {
                                 "task": "Rotate compromised password safely using blind tools.",
                                 "credential": view.model_dump(),
+                                "policy": active_policy.model_dump(),
                                 "initial_page": initial_page,
                             },
                             ensure_ascii=True,
@@ -322,7 +405,7 @@ class BlindRotationAgent:
                             if tc.name == "navigate":
                                 res = await browser.navigate(str(args["url"]), str(args.get("handle") or handle))
                             elif tc.name == "inspect_page":
-                                res = await browser.inspect_page()
+                                res = await browser.inspect_page(handle=handle)
                             elif tc.name == "click":
                                 res = await browser.click(str(args["selector"]), handle=str(args.get("handle") or handle))
                             elif tc.name == "fill_secret":
@@ -330,6 +413,46 @@ class BlindRotationAgent:
                                     str(args["selector"]),
                                     str(args.get("handle") or handle),
                                     args["slot"],
+                                )
+                            elif tc.name == "regenerate_candidate":
+                                if regeneration_count >= 4:
+                                    res = {"error": "Maximum adaptive candidate regenerations reached."}
+                                else:
+                                    regeneration_count += 1
+                                    active_policy = PasswordPolicy(
+                                        length=int(args.get("length", active_policy.length)),
+                                        include_symbols=bool(args.get("include_symbols", active_policy.include_symbols)),
+                                        exclude_ambiguous=active_policy.exclude_ambiguous,
+                                        allowed_symbols=args.get("allowed_symbols"),
+                                    )
+                                    res = self.broker.regenerate_candidate(
+                                        handle,
+                                        active_policy,
+                                        reason=str(args.get("reason", "site_policy_adaptation")),
+                                        verify_hibp=verify_hibp,
+                                    )
+                                    res["allowed_symbols"] = active_policy.allowed_symbols
+                                    self._emit(
+                                        on_progress,
+                                        handle,
+                                        "policy_adapted",
+                                        f"Adapted candidate password policy (length={active_policy.length}, symbols={active_policy.include_symbols})",
+                                        step=steps_taken,
+                                        max_steps=max_steps,
+                                    )
+                            elif tc.name == "dismiss_overlays":
+                                res = await browser.dismiss_overlays(handle=str(args.get("handle") or handle))
+                            elif tc.name == "probe_well_known_change_password":
+                                res = await browser.probe_well_known_change_password(str(args.get("handle") or handle))
+                            elif tc.name == "press_key":
+                                res = await browser.press_key(str(args["key"]), handle=str(args.get("handle") or handle))
+                            elif tc.name == "scroll":
+                                direction = "up" if str(args.get("direction", "down")).lower() == "up" else "down"
+                                res = await browser.scroll(direction, handle=str(args.get("handle") or handle))
+                            elif tc.name == "wait_for_change":
+                                res = await browser.wait_for_change(
+                                    int(args.get("timeout_ms", 2000)),
+                                    handle=str(args.get("handle") or handle),
                                 )
                             elif tc.name == "request_human_intervention":
                                 self._emit(
@@ -376,6 +499,22 @@ class BlindRotationAgent:
                                 context=f"tool_error:{tc.name}",
                             )
                             res = {"error": str(safe_tool_err)}
+
+                        action_sig = json.dumps(
+                            {"name": tc.name, "args": args, "url": res.get("url", "") if isinstance(res, dict) else ""},
+                            sort_keys=True,
+                            default=str,
+                        )
+                        if action_sig == last_action_sig:
+                            repeat_count += 1
+                            if repeat_count >= 2 and isinstance(res, dict):
+                                res["loop_warning"] = (
+                                    "Repeated identical action with unchanged URL; try a different selector, "
+                                    "dismiss_overlays, regenerate_candidate, probe_well_known_change_password, or abort."
+                                )
+                        else:
+                            last_action_sig = action_sig
+                            repeat_count = 0
 
                         safe_res = self.broker.sanitize_for_llm(res, context=f"tool:{tc.name}")
                         messages.append(

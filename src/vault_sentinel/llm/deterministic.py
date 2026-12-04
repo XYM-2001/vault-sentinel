@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from ..models import PasswordPolicy
+from ..policy import is_password_policy_rejection, parse_site_password_policy
 from .base import LLMResponse, ToolCall
 
 
@@ -16,6 +18,7 @@ def _input_meta(inp: dict[str, Any]) -> str:
             str(inp.get("label", "")),
             str(inp.get("placeholder", "")),
             str(inp.get("autocomplete", "")),
+            str(inp.get("describedby", "")),
         ]
     ).lower()
 
@@ -46,11 +49,17 @@ class DeterministicRuleProvider:
         return f"det_{self._call_counter}"
 
     @staticmethod
-    def _extract_context(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], Optional[dict[str, Any]], set[str], bool]:
+    def _extract_context(messages: list[dict[str, Any]]) -> dict[str, Any]:
         meta: dict[str, Any] = {}
         latest_page: Optional[dict[str, Any]] = None
         filled_slots_on_url: set[str] = set()
         hitl_done = False
+        overlay_dismissed_urls: set[str] = set()
+        well_known_probed = False
+        clicked_links: set[str] = set()
+        regen_count = 0
+        just_regenerated = False
+        current_policy = PasswordPolicy()
 
         if messages and messages[0].get("role") == "user":
             try:
@@ -59,7 +68,9 @@ class DeterministicRuleProvider:
                     meta = parsed.get("credential", parsed)
                     if "initial_page" in parsed:
                         latest_page = parsed["initial_page"]
-            except json.JSONDecodeError:
+                    if isinstance(parsed.get("policy"), dict):
+                        current_policy = PasswordPolicy.model_validate(parsed["policy"])
+            except Exception:
                 pass
 
         for msg in messages:
@@ -67,14 +78,39 @@ class DeterministicRuleProvider:
                 continue
             name = msg.get("name")
             raw = msg.get("content")
-            data = json.loads(raw) if isinstance(raw, str) else raw
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+            except json.JSONDecodeError:
+                continue
             if not isinstance(data, dict):
                 continue
 
-            if name in ("inspect_page", "navigate", "click"):
+            if name in ("inspect_page", "navigate", "click", "press_key", "scroll", "wait_for_change"):
                 latest_page = data
                 filled_slots_on_url.clear()
                 hitl_done = False
+                just_regenerated = False
+            elif name == "dismiss_overlays":
+                latest_page = data
+                if data.get("url"):
+                    overlay_dismissed_urls.add(str(data["url"]))
+            elif name == "probe_well_known_change_password":
+                well_known_probed = True
+                if data.get("url"):
+                    latest_page = data
+                filled_slots_on_url.clear()
+                just_regenerated = False
+            elif name == "regenerate_candidate":
+                regen_count += 1
+                just_regenerated = True
+                filled_slots_on_url.clear()
+                if isinstance(data.get("length"), int):
+                    current_policy = PasswordPolicy(
+                        length=data["length"],
+                        include_symbols=bool(data.get("include_symbols", current_policy.include_symbols)),
+                        exclude_ambiguous=current_policy.exclude_ambiguous,
+                        allowed_symbols=data.get("allowed_symbols", current_policy.allowed_symbols),
+                    )
             elif name == "request_human_intervention":
                 hitl_done = True
                 if isinstance(data.get("page"), dict):
@@ -84,7 +120,26 @@ class DeterministicRuleProvider:
                 sel = str(data.get("selector", ""))
                 filled_slots_on_url.add(f"{slot}:{sel}")
 
-        return meta, latest_page, filled_slots_on_url, hitl_done
+        for msg in messages:
+            if msg.get("role") == "assistant":
+                for tc in msg.get("tool_calls", []):
+                    if tc.get("name") == "click":
+                        sel = str((tc.get("arguments") or {}).get("selector", ""))
+                        if sel:
+                            clicked_links.add(sel)
+
+        return {
+            "cred": meta,
+            "page": latest_page,
+            "filled_pairs": filled_slots_on_url,
+            "hitl_done": hitl_done,
+            "overlay_dismissed_urls": overlay_dismissed_urls,
+            "well_known_probed": well_known_probed,
+            "clicked_links": clicked_links,
+            "regen_count": regen_count,
+            "just_regenerated": just_regenerated,
+            "policy": current_policy,
+        }
 
     async def next_action(
         self,
@@ -93,13 +148,36 @@ class DeterministicRuleProvider:
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
         del system_instruction, tools
-        cred, page, filled_pairs, hitl_done = self._extract_context(messages)
+        ctx = self._extract_context(messages)
+        cred = ctx["cred"]
+        page = ctx["page"]
+        filled_pairs: set[str] = ctx["filled_pairs"]
+        hitl_done: bool = ctx["hitl_done"]
+        overlay_dismissed_urls: set[str] = ctx["overlay_dismissed_urls"]
+        well_known_probed: bool = ctx["well_known_probed"]
+        clicked_links: set[str] = ctx["clicked_links"]
+        regen_count: int = ctx["regen_count"]
+        just_regenerated: bool = ctx["just_regenerated"]
+        current_policy: PasswordPolicy = ctx["policy"]
+
         handle = str(cred.get("handle", ""))
         change_url = cred.get("change_password_url")
 
         if page is None:
             return LLMResponse(
                 tool_calls=[ToolCall(id=self._next_id(), name="inspect_page", arguments={})]
+            )
+
+        page_url = str(page.get("url", ""))
+        if page.get("overlay_detected") and page_url not in overlay_dismissed_urls:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_id(),
+                        name="dismiss_overlays",
+                        arguments={"handle": handle},
+                    )
+                ]
             )
 
         blocker = page.get("hitl_blocker")
@@ -113,13 +191,16 @@ class DeterministicRuleProvider:
                         arguments={
                             "handle": handle,
                             "reason": reason,
-                            "message": f"Detected {reason} on {page.get('url', '')}; human input required.",
+                            "message": f"Detected {reason} on {page_url}; human input required.",
                         },
                     )
                 ]
             )
 
-        notices = " ".join(page.get("notices", [])).lower()
+        notices_list = [str(n) for n in page.get("notices", [])]
+        hints_list = [str(h) for h in page.get("hints", [])]
+        notices = " ".join(notices_list).lower()
+
         if any(
             phrase in notices
             for phrase in (
@@ -178,6 +259,50 @@ class DeterministicRuleProvider:
             and any(any(tok in _input_meta(inp) for tok in ("new", "confirm")) for inp in pw_inputs)
         )
 
+        # Adaptive site password policy negotiation on change-password forms
+        if is_change_form and pw_inputs and regen_count < 3 and not just_regenerated:
+            max_lens = [
+                int(inp["maxlength"])
+                for inp in pw_inputs
+                if isinstance(inp.get("maxlength"), int) and inp["maxlength"] >= 8
+            ]
+            min_lens = [
+                int(inp["minlength"])
+                for inp in pw_inputs
+                if isinstance(inp.get("minlength"), int) and inp["minlength"] >= 8
+            ]
+            inferred_max = min(max_lens) if max_lens else None
+            inferred_min = max(min_lens) if min_lens else None
+
+            if is_password_policy_rejection(notices_list) or (
+                inferred_max is not None and inferred_max < current_policy.length
+            ):
+                adapted = parse_site_password_policy(
+                    notices_list,
+                    hints=hints_list,
+                    input_maxlength=inferred_max,
+                    input_minlength=inferred_min,
+                    current=current_policy,
+                )
+                if adapted is not None:
+                    args: dict[str, Any] = {
+                        "handle": handle,
+                        "length": adapted.length,
+                        "include_symbols": adapted.include_symbols,
+                        "reason": "Adapted candidate to target site password policy",
+                    }
+                    if adapted.allowed_symbols:
+                        args["allowed_symbols"] = adapted.allowed_symbols
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id=self._next_id(),
+                                name="regenerate_candidate",
+                                arguments=args,
+                            )
+                        ]
+                    )
+
         if is_change_form and pw_inputs:
             current_inp: Optional[dict[str, Any]] = None
             new_inp: Optional[dict[str, Any]] = None
@@ -214,7 +339,8 @@ class DeterministicRuleProvider:
                 if target is None:
                     continue
                 sel = str(target["selector"])
-                if not target.get("has_value") and f"{slot}:{sel}" not in filled_pairs:
+                needs_fill = just_regenerated or (not target.get("has_value"))
+                if needs_fill and f"{slot}:{sel}" not in filled_pairs:
                     return LLMResponse(
                         tool_calls=[
                             ToolCall(
@@ -338,7 +464,7 @@ class DeterministicRuleProvider:
                 )
 
         # Logged-in intermediate page without password inputs yet
-        if change_url and str(page.get("url", "")).rstrip("/") != str(change_url).rstrip("/"):
+        if change_url and page_url.rstrip("/") != str(change_url).rstrip("/"):
             return LLMResponse(
                 tool_calls=[
                     ToolCall(
@@ -352,16 +478,31 @@ class DeterministicRuleProvider:
         for act in page.get("actions", []):
             txt = str(act.get("text", "")).lower()
             href = str(act.get("href", "")).lower()
-            if any(w in f"{txt} {href}" for w in ("security", "password", "change-password", "settings")):
+            sel = str(act.get("selector", ""))
+            if sel in clicked_links:
+                continue
+            if any(w in f"{txt} {href}" for w in ("change password", "change-password", "security", "password", "settings", "account")):
                 return LLMResponse(
                     tool_calls=[
                         ToolCall(
                             id=self._next_id(),
                             name="click",
-                            arguments={"selector": act["selector"], "handle": handle},
+                            arguments={"selector": sel, "handle": handle},
                         )
                     ]
                 )
+
+        # Probe W3C /.well-known/change-password if we haven't tried it yet
+        if not well_known_probed:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=self._next_id(),
+                        name="probe_well_known_change_password",
+                        arguments={"handle": handle},
+                    )
+                ]
+            )
 
         return LLMResponse(
             tool_calls=[

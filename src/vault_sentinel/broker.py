@@ -128,6 +128,8 @@ class SecretBroker:
         pol = policy or PasswordPolicy()
         entry = self.vault.get_trusted_entry(handle)
         forbidden = {entry.current_password}
+        if entry.pending_password:
+            forbidden.add(entry.pending_password)
         forbidden.update(a.password for a in entry.password_history)
         forbidden.update(a.password for a in entry.abandoned_candidates)
 
@@ -138,6 +140,7 @@ class SecretBroker:
                 length=pol.length,
                 include_symbols=pol.include_symbols,
                 exclude_ambiguous=pol.exclude_ambiguous,
+                allowed_symbols=pol.allowed_symbols,
             )
             if candidate in forbidden:
                 continue
@@ -156,13 +159,45 @@ class SecretBroker:
         self.audit_log.log_event(
             "rotation.prepared",
             handle=handle,
-            details={"length": len(new_password), "hibp_verified": hibp_checked},
+            details={
+                "length": len(new_password),
+                "include_symbols": pol.include_symbols,
+                "hibp_verified": hibp_checked,
+            },
         )
         return {
             "handle": handle,
             "pending_ready": True,
             "length": len(new_password),
+            "include_symbols": pol.include_symbols,
             "hibp_verified": hibp_checked,
+        }
+
+    def regenerate_candidate(
+        self,
+        handle: str,
+        policy: PasswordPolicy,
+        *,
+        reason: str = "site_policy_adaptation",
+        verify_hibp: bool = False,
+    ) -> dict[str, Any]:
+        """Regenerate pending_password with adapted site constraints without exposing plaintext."""
+        meta = self.prepare_rotation(handle, policy, verify_hibp=verify_hibp)
+        safe_reason = str(self.sanitize_for_llm(reason, context="broker.regenerate_reason"))[:120]
+        self.audit_log.log_event(
+            "rotation.candidate_regenerated",
+            handle=handle,
+            details={
+                "reason": safe_reason,
+                "length": meta["length"],
+                "include_symbols": policy.include_symbols,
+                "restricted_symbols": bool(policy.allowed_symbols),
+            },
+        )
+        return {
+            **meta,
+            "regenerated": True,
+            "reason": safe_reason,
         }
 
     def resolve_secret_for_browser(

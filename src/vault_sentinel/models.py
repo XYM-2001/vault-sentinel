@@ -95,9 +95,10 @@ class BlindCredentialView(BaseModel):
 
 
 class PasswordPolicy(BaseModel):
-    length: int = Field(default=24, ge=12, le=128)
+    length: int = Field(default=24, ge=8, le=128)
     include_symbols: bool = True
     exclude_ambiguous: bool = True
+    allowed_symbols: Optional[str] = None
 
 
 class AlertEmailFinding(BaseModel):
@@ -155,6 +156,43 @@ class HitlPrompt(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
     status: Literal["pending", "approved", "aborted"] = "pending"
     response_note: Optional[str] = None
+
+
+class RemediationItem(BaseModel):
+    """Blind, risk-ranked remediation target for autonomous triage."""
+
+    handle: str
+    site_name: str
+    username_masked: str
+    priority_score: int = Field(..., ge=0, le=100)
+    severity: Literal["critical", "high", "medium", "low"]
+    recommended_action: Literal["rotate_now", "rotate_soon", "review_manual"]
+    reasons: list[str] = Field(default_factory=list)
+    compromised: bool = False
+    breach_count: int = 0
+    has_change_url: bool = False
+
+
+class RemediationPlan(BaseModel):
+    generated_at: str = Field(default_factory=utc_now_iso)
+    health_score_before: int
+    total_credentials: int
+    actionable_count: int
+    items: list[RemediationItem] = Field(default_factory=list)
+
+
+class BatchRemediationReport(BaseModel):
+    started_at: str
+    completed_at: str = Field(default_factory=utc_now_iso)
+    health_score_before: int
+    health_score_after: int
+    attempted: int
+    rotated: int = 0
+    dry_run: int = 0
+    aborted: int = 0
+    failed: int = 0
+    skipped: int = 0
+    results: list[RotationResult] = Field(default_factory=list)
 
 
 def compute_vault_health_score(views: list[BlindCredentialView]) -> int:
