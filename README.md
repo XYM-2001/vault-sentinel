@@ -118,13 +118,15 @@ sequenceDiagram
 | Area | Capabilities |
 | --- | --- |
 | **Blind-LLM Security Boundary** | Reasoning agents receive only opaque handles (`cred_...`), masked usernames (`a***@example.com`), pinned domains, and scrubbed DOM metadata. `RedactionFirewall` strips raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped secret variants before any data leaves the trusted zone. |
+| **Adaptive Blind Browser Agent** | Supports 1-step & 2-step logins, **adaptive password policy negotiation** (`regenerate_candidate` when a site enforces max length or symbol restrictions), cookie/modal overlay dismissal, W3C `/.well-known/change-password` discovery, and **pinned same-origin iframe** inspection & direct `fill()`. |
+| **Autonomous Batch Remediation** | `RemediationOrchestrator` performs blind risk triage (`critical` -> `low`), executes prioritized multi-credential `auto-rotate` campaigns, automatically re-audits cross-site password reuse after rotations, and tracks Vault Health Score deltas. |
 | **Encrypted Local Vault & Adapters** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `fsync` + `os.replace`, `RLock` thread safety, nested `batch_write()`, master passphrase `rekey`, and pluggable **KeePassXC** / **Bitwarden** CLI adapters. |
 | **Multi-Manager CSV Import** | Imports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports (via CLI or in-memory via dashboard) with deduplication, URL normalization, and `--shred-source` secure deletion. |
 | **Multi-Source Leak Detection** | **HIBP k-Anonymity** (5-char SHA-1 prefix only, `Add-Padding: true`, retries, concurrent unique-prefix prefetch), **Blind Hygiene Audit** (keyed HMAC-SHA-256 reuse, entropy, predictable patterns, age), and **Google Alert / Breach Email Parser** (`.eml`/`.mbox`/IMAP with local PII stripping). |
-| **Anti-Phishing & Two-Phase Rotation** | Enforces HTTPS and exact/subdomain pinning on `allowed_domains` across redirects and post-MFA transitions; verifies 1-step & 2-step re-login in a clean browser context before committing; archives prior/abandoned passwords to prevent lockouts. |
+| **Anti-Phishing & Two-Phase Rotation** | Enforces HTTPS and exact/subdomain pinning on `allowed_domains` across redirects, child iframes, and post-MFA transitions; verifies re-login in a clean browser context before committing; archives prior/abandoned passwords to prevent lockouts. |
 | **Human-in-the-Loop (HITL)** | Automatically pauses on MFA/2FA/OTP or CAPTCHA gates and surfaces prompts in the CLI or live dashboard—never attempts to bypass security controls. |
-| **Pluggable LLM Planners** | **Gemini Interactions API** (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature continuity), **Local OpenAI-compatible** (Ollama / LM Studio / vLLM), and **Deterministic Rule Planner** (100% offline). |
-| **Hardened Local Dashboard** | Loopback-only (`127.0.0.1` / `localhost`) FastAPI console with strict `Content-Security-Policy` (`script-src 'self'`), cross-site `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, Vault Health Score ring, write-only CRUD/import modals, and tamper-evident audit timeline. |
+| **Pluggable & Hybrid LLM Planners** | **Hybrid Planner** (`HybridLLMProvider` combining deterministic fast-path with automatic LLM escalation & loop breaking), **Gemini Interactions API** (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature continuity), **Local OpenAI-compatible** (Ollama / LM Studio / vLLM), and **Deterministic Rule Planner** (100% offline). |
+| **Hardened Local Dashboard** | Loopback-only (`127.0.0.1` / `localhost`) FastAPI console with strict `Content-Security-Policy` (`script-src 'self'`), cross-site `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, Vault Health Score ring, Autonomous Remediation Plan modal, write-only CRUD/import modals, and tamper-evident audit timeline. |
 
 ---
 
@@ -165,13 +167,16 @@ vault-sentinel scan --vault ~/.vault-sentinel/default.vault --alerts-dir ~/alert
 vault-sentinel parse-alert ~/alerts-eml/alert.eml --vault ~/.vault-sentinel/default.vault
 ```
 
-### 3. Rotate a Compromised Credential (Blind Agent)
+### 3. Triage & Autonomously Rotate Compromised Credentials
 
 ```bash
-# Offline deterministic planner (no API key required)
-vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider deterministic --verify-hibp
+# Inspect risk-ranked zero-knowledge remediation plan
+vault-sentinel plan --vault ~/.vault-sentinel/default.vault --min-severity medium
 
-# Gemini Interactions API (store=False, stateless thought signature continuity)
+# Autonomously rotate all high/critical credentials (hybrid fast-path + LLM escalation)
+vault-sentinel auto-rotate --vault ~/.vault-sentinel/default.vault --min-severity high --provider hybrid --verify-hibp
+
+# Rotate a single credential with Gemini Interactions API (store=False, stateless thought continuity)
 export GEMINI_API_KEY="your-key"
 vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider gemini
 
@@ -182,7 +187,7 @@ vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault 
 ### 4. Launch the Local-Only Dashboard & Monitoring Daemon
 
 ```bash
-vault-sentinel dashboard --vault ~/.vault-sentinel/default.vault --port 8765 --provider deterministic
+vault-sentinel dashboard --vault ~/.vault-sentinel/default.vault --port 8765 --provider hybrid
 # Serves exclusively on http://127.0.0.1:8765/ (session token embedded via meta tag)
 
 # Background leak monitoring & systemd --user unit generation
@@ -211,6 +216,8 @@ vault-sentinel verify-audit --audit-log ~/.vault-sentinel/audit.jsonl
 | `vault-sentinel import-csv <path>` | Import Chrome/Google/Bitwarden/Firefox CSV with optional `--shred-source`. |
 | `vault-sentinel scan` | Run HIBP k-anonymity, blind hygiene audit, and local alert directory scan. |
 | `vault-sentinel parse-alert <eml>` | Strip PII from an `.eml` breach alert and flag matching vault handles. |
+| `vault-sentinel plan` | Generate a blind risk-ranked remediation plan (`--min-severity`, `--json-out`). |
+| `vault-sentinel auto-rotate` | Autonomously triage and batch-rotate at-risk credentials (`--min-severity`, `--limit`, `--provider`). |
 | `vault-sentinel rotate <handle>` | Run blind Playwright password rotation (`--provider`, `--dry-run`, `--verify-hibp`, `--length`). |
 | `vault-sentinel dashboard` | Launch loopback-only FastAPI dashboard (`--provider`, `--no-hibp`, `--open`). |
 | `vault-sentinel daemon` | Run periodic background scanning (`--interval`, `--once`, `--alerts-dir`). |
@@ -232,18 +239,20 @@ vault-sentinel/
 ├── scripts/
 │   └── check_no_pii.py          # Repository privacy & secret scanner
 ├── src/vault_sentinel/
-│   ├── agent.py                 # BlindRotationAgent orchestration & re-login verification
+│   ├── agent.py                 # BlindRotationAgent orchestration, tool loop & relogin check
 │   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
-│   ├── broker.py                # SecretBroker (domain pinning & two-phase rotation)
-│   ├── cli.py                   # Click CLI entrypoint
+│   ├── broker.py                # SecretBroker (domain pinning, two-phase & adaptive regen)
+│   ├── cli.py                   # Click CLI entrypoint (17 commands)
 │   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
 │   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
-│   ├── models.py                # VaultEntry, BlindCredentialView, Health Score models
+│   ├── models.py                # VaultEntry, BlindCredentialView, Remediation & Health models
+│   ├── orchestrator.py          # Blind risk triage & autonomous batch remediation campaigns
+│   ├── policy.py                # Adaptive target-site password policy parser
 │   ├── redaction.py             # RedactionFirewall (multi-encoding secret scrubber)
-│   ├── browser/                 # BlindBrowserSession (Playwright direct injection)
+│   ├── browser/                 # BlindBrowserSession (Playwright, overlays, iframes, well-known)
 │   ├── dashboard/               # Loopback FastAPI app + strict-CSP static UI
 │   ├── detectors/               # HIBP k-anonymity, blind hygiene, email alert parser
-│   ├── llm/                     # Gemini Interactions API, Local OpenAI, Deterministic rules
+│   ├── llm/                     # Hybrid, Gemini Interactions API, Local OpenAI, Deterministic
 │   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer
 ├── tests/                       # Unit, adversarial zero-knowledge, & Playwright E2E suite
 ├── README.md

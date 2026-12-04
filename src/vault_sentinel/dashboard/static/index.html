@@ -21,6 +21,7 @@
         <span id="provider-badge" class="chip">Planner: —</span>
         <span id="chain-badge" class="badge neutral">Audit Chain: Checking…</span>
         <button id="scan-btn" type="button" class="btn btn-primary">Scan Vault</button>
+        <button id="remediate-btn" type="button" class="btn btn-secondary">Auto-Remediate</button>
         <button id="add-cred-btn" type="button" class="btn btn-secondary">+ Add Credential</button>
         <button id="import-btn" type="button" class="btn btn-secondary">Import</button>
         <button id="refresh-btn" type="button" class="btn btn-ghost">Refresh</button>
@@ -293,6 +294,33 @@
       <div class="modal-footer">
         <button type="button" id="delete-modal-cancel" class="btn btn-secondary">Cancel</button>
         <button type="button" id="delete-modal-confirm" class="btn btn-danger">Delete Entry</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="remediation-modal" class="modal" aria-labelledby="remediation-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="remediation-modal-title">Autonomous Remediation Plan</h3>
+        <button type="button" id="remediation-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="controls-bar">
+          <label class="toggle-inline">
+            <span>Min Severity:</span>
+            <select id="remediation-min-severity" class="input-control">
+              <option value="critical">Critical</option>
+              <option value="high" selected>High &amp; Critical</option>
+              <option value="medium">Medium &amp; Above</option>
+            </select>
+          </label>
+          <span id="remediation-summary" class="sub">Loading plan…</span>
+        </div>
+        <div id="remediation-items" class="activity-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="remediation-dryrun-btn" class="btn btn-secondary">Dry-Run Campaign</button>
+        <button type="button" id="remediation-run-btn" class="btn btn-primary">Auto-Rotate All</button>
       </div>
     </div>
   </dialog>

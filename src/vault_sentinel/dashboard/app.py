@@ -22,10 +22,12 @@ from ..llm.base import LLMProvider
 from ..llm.deterministic import DeterministicRuleProvider
 from ..models import (
     HitlPrompt,
+    PasswordPolicy,
     RotationProgressEvent,
     RotationResult,
     compute_vault_health_score,
 )
+from ..orchestrator import RemediationOrchestrator, SeverityLevel
 from ..vault.base import CredentialNotFoundError, VaultError
 from ..vault.importers import ChromeCSVImporter
 
@@ -69,6 +71,19 @@ class RotateRequest(BaseModel):
     dry_run: bool = False
     verify_relogin: bool = True
     verify_hibp: bool = False
+
+
+class RemediationRunRequest(BaseModel):
+    min_severity: SeverityLevel = "high"
+    limit: Optional[int] = Field(default=None, ge=1, le=50)
+    handles: Optional[list[str]] = None
+    dry_run: bool = False
+    verify_relogin: bool = True
+    verify_hibp: bool = False
+    max_steps: int = Field(default=20, ge=4, le=50)
+    stop_on_error: bool = False
+    password_length: int = Field(default=24, ge=8, le=128)
+    include_symbols: bool = True
 
 
 class HitlDecisionRequest(BaseModel):
@@ -469,6 +484,65 @@ def create_dashboard_app(
             return broker.sanitize_for_llm(result.model_dump(), context="dashboard.rotate")
         finally:
             active_rotations.pop(handle, None)
+
+    @app.get("/api/remediation/plan", dependencies=[Depends(require_token)])
+    async def api_remediation_plan(
+        min_severity: SeverityLevel = "medium",
+        include_healthy: bool = False,
+    ) -> dict[str, Any]:
+        orchestrator = RemediationOrchestrator(
+            broker,
+            llm_factory or DeterministicRuleProvider,
+            headless=headless,
+            hitl_handler=coordinator.handle_prompt,
+        )
+        plan = orchestrator.plan_remediation(
+            min_severity=min_severity,
+            include_healthy=include_healthy,
+        )
+        return broker.sanitize_for_llm(plan.model_dump(), context="dashboard.remediation_plan")
+
+    @app.post("/api/remediation/run", dependencies=[Depends(require_token)])
+    async def api_remediation_run(body: Optional[RemediationRunRequest] = None) -> dict[str, Any]:
+        req = body or RemediationRunRequest()
+        if active_rotations:
+            raise HTTPException(status_code=409, detail="A rotation or remediation campaign is already active.")
+
+        campaign_key = "__campaign__"
+        active_rotations[campaign_key] = RotationProgressEvent(
+            handle=campaign_key,
+            stage="campaign_starting",
+            step=0,
+            max_steps=0,
+            message=f"Starting autonomous {'dry-run' if req.dry_run else 'remediation'} campaign (min_severity={req.min_severity})...",
+        ).model_dump()
+
+        def on_progress(ev: RotationProgressEvent) -> None:
+            active_rotations[campaign_key] = ev.model_dump()
+
+        try:
+            orchestrator = RemediationOrchestrator(
+                broker,
+                llm_factory or DeterministicRuleProvider,
+                headless=headless,
+                hitl_handler=coordinator.handle_prompt,
+            )
+            policy = PasswordPolicy(length=req.password_length, include_symbols=req.include_symbols)
+            report = await orchestrator.execute_plan(
+                handles=req.handles,
+                min_severity=req.min_severity,
+                limit=req.limit,
+                policy=policy,
+                dry_run=req.dry_run,
+                verify_relogin=req.verify_relogin,
+                verify_hibp=req.verify_hibp,
+                max_steps=req.max_steps,
+                stop_on_error=req.stop_on_error,
+                on_progress=on_progress,
+            )
+            return broker.sanitize_for_llm(report.model_dump(), context="dashboard.remediation_run")
+        finally:
+            active_rotations.pop(campaign_key, None)
 
     @app.get("/api/hitl", dependencies=[Depends(require_token)])
     async def api_hitl() -> list[dict[str, Any]]:

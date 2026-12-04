@@ -622,6 +622,67 @@
     }
   }
 
+  async function loadRemediationPlan() {
+    const minSev = el('remediation-min-severity').value || 'high';
+    const summaryEl = el('remediation-summary');
+    const listEl = el('remediation-items');
+    summaryEl.textContent = 'Calculating risk triage…';
+    listEl.innerHTML = '';
+    try {
+      const plan = await api(`/api/remediation/plan?min_severity=${encodeURIComponent(minSev)}`);
+      summaryEl.textContent = `${plan.actionable_count} target(s) · Health ${plan.health_score_before}/100`;
+      const items = plan.items || [];
+      el('remediation-dryrun-btn').disabled = items.length === 0;
+      el('remediation-run-btn').disabled = items.length === 0;
+      if (!items.length) {
+        listEl.innerHTML = '<div class="sub">No credentials require remediation at this severity threshold.</div>';
+        return;
+      }
+      listEl.innerHTML = items.map((it) => {
+        const badgeCls = it.severity === 'critical' || it.severity === 'high' ? 'danger' : 'warn';
+        return `<div class="activity-row">
+          <div>
+            <span class="badge ${badgeCls}">${escapeHtml(it.severity.toUpperCase())} ${escapeHtml(it.priority_score)}</span>
+            <strong>${escapeHtml(it.site_name)}</strong>
+            <code>${escapeHtml(it.handle)}</code>
+            <div class="sub">${escapeHtml((it.reasons || []).join(' · '))}</div>
+          </div>
+          <span class="badge neutral">${escapeHtml(it.recommended_action)}</span>
+        </div>`;
+      }).join('');
+    } catch (err) {
+      summaryEl.textContent = 'Failed to load plan: ' + err.message;
+    }
+  }
+
+  async function runRemediationCampaign(dryRun) {
+    const minSev = el('remediation-min-severity').value || 'high';
+    const verifyRelogin = Boolean(el('verify-relogin-toggle') && el('verify-relogin-toggle').checked);
+    el('remediation-modal').close();
+    state.busyHandles.add('__campaign__');
+    updateFastPolling();
+    setToast(`Autonomous ${dryRun ? 'dry-run' : 'remediation'} campaign started (min_severity=${minSev})…`);
+    try {
+      const rep = await api('/api/remediation/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          min_severity: minSev,
+          dry_run: dryRun,
+          verify_relogin: verifyRelogin,
+        }),
+      });
+      setToast(
+        `Campaign done: rotated=${rep.rotated}, dry_run=${rep.dry_run}, aborted=${rep.aborted}, failed=${rep.failed} (Health ${rep.health_score_before} -> ${rep.health_score_after}).`,
+        rep.failed > 0
+      );
+    } catch (err) {
+      setToast('Remediation campaign error: ' + err.message, true);
+    } finally {
+      state.busyHandles.delete('__campaign__');
+      await refreshAll().catch(() => {});
+    }
+  }
+
   function wireEvents() {
     initTheme();
 
@@ -631,6 +692,14 @@
     });
 
     el('scan-btn').addEventListener('click', triggerScan);
+    el('remediate-btn').addEventListener('click', () => {
+      el('remediation-modal').showModal();
+      loadRemediationPlan();
+    });
+    el('remediation-modal-close').addEventListener('click', () => el('remediation-modal').close());
+    el('remediation-min-severity').addEventListener('change', loadRemediationPlan);
+    el('remediation-dryrun-btn').addEventListener('click', () => runRemediationCampaign(true));
+    el('remediation-run-btn').addEventListener('click', () => runRemediationCampaign(false));
     el('refresh-btn').addEventListener('click', () => {
       refreshAll().catch((err) => setToast('Refresh error: ' + err.message, true));
     });

@@ -21,6 +21,7 @@ from .detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vaul
 from .llm.base import LLMProvider
 from .llm.deterministic import DeterministicRuleProvider
 from .llm.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider
+from .llm.hybrid import HybridLLMProvider
 from .llm.local_openai import OpenAICompatibleProvider
 from .models import (
     HitlPrompt,
@@ -28,6 +29,7 @@ from .models import (
     RotationProgressEvent,
     compute_vault_health_score,
 )
+from .orchestrator import RemediationOrchestrator, SeverityLevel
 from .redaction import RedactionFirewall
 from .vault.base import CredentialNotFoundError, VaultError, VaultLockedError
 from .vault.importers import ChromeCSVImporter
@@ -112,6 +114,22 @@ def _make_llm_factory(
         return lambda: GeminiProvider(model=model or DEFAULT_GEMINI_MODEL)
     if provider == "local":
         return lambda: OpenAICompatibleProvider(base_url=base_url, model=model or "qwen2.5:14b")
+    if provider == "hybrid":
+        def _build_hybrid() -> LLMProvider:
+            escalate: Optional[LLMProvider] = None
+            if os.environ.get("GEMINI_API_KEY"):
+                try:
+                    escalate = GeminiProvider(model=model or DEFAULT_GEMINI_MODEL)
+                except RuntimeError:
+                    escalate = None
+            elif os.environ.get("VAULT_SENTINEL_LOCAL_LLM_URL"):
+                escalate = OpenAICompatibleProvider(
+                    base_url=os.environ["VAULT_SENTINEL_LOCAL_LLM_URL"],
+                    model=model or "qwen2.5:14b",
+                )
+            return HybridLLMProvider(llm_provider=escalate, mode="fast_deterministic")
+
+        return _build_hybrid
     return lambda: DeterministicRuleProvider()
 
 
@@ -538,8 +556,8 @@ def parse_alert(
 @click.option("--passphrase-env", default=None)
 @click.option(
     "--provider",
-    type=click.Choice(["deterministic", "gemini", "local"]),
-    default="deterministic",
+    type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
+    default="hybrid",
     show_default=True,
 )
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
@@ -548,8 +566,9 @@ def parse_alert(
 @click.option("--dry-run", is_flag=True)
 @click.option("--no-verify-relogin", is_flag=True)
 @click.option("--verify-hibp", is_flag=True, help="Check generated candidate against HIBP k-anonymity.")
-@click.option("--length", default=24, show_default=True, type=click.IntRange(12, 128), help="Generated password length.")
+@click.option("--length", default=24, show_default=True, type=click.IntRange(8, 128), help="Generated password length.")
 @click.option("--no-symbols", is_flag=True, help="Exclude symbols when generating candidate password.")
+@click.option("--max-steps", default=20, show_default=True, type=click.IntRange(4, 50), help="Maximum agent steps.")
 @click.option("--json-out", is_flag=True, help="Print RotationResult JSON only.")
 @_handle_cli_errors
 def rotate(
@@ -566,6 +585,7 @@ def rotate(
     verify_hibp: bool,
     length: int,
     no_symbols: bool,
+    max_steps: int,
     json_out: bool,
 ) -> None:
     """Rotate a credential using the blind browser agent."""
@@ -589,6 +609,7 @@ def rotate(
             agent.rotate_credential(
                 handle,
                 policy=policy,
+                max_steps=max_steps,
                 dry_run=dry_run,
                 verify_relogin=not no_verify_relogin,
                 verify_hibp=verify_hibp,
@@ -603,6 +624,147 @@ def rotate(
             f"Rotation {result.status.upper()} for {result.handle} "
             f"(steps={result.steps_taken}, verified_relogin={result.verified_relogin}): {result.message}",
             fg=color,
+        )
+    finally:
+        enc_vault.lock()
+
+
+@main.command("plan")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option(
+    "--min-severity",
+    type=click.Choice(["critical", "high", "medium", "low"]),
+    default="medium",
+    show_default=True,
+)
+@click.option("--include-healthy", is_flag=True, help="Include healthy credentials in plan output.")
+@click.option("--json-out", is_flag=True, help="Print RemediationPlan JSON.")
+@_handle_cli_errors
+def plan_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    min_severity: SeverityLevel,
+    include_healthy: bool,
+    json_out: bool,
+) -> None:
+    """Generate a blind risk-ranked remediation plan across the vault."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    try:
+        orchestrator = RemediationOrchestrator(broker, lambda: DeterministicRuleProvider())
+        plan = orchestrator.plan_remediation(
+            min_severity=min_severity,
+            include_healthy=include_healthy,
+        )
+        if json_out:
+            click.echo(json.dumps(plan.model_dump(), indent=2))
+            return
+        click.echo(
+            f"Remediation Plan — Vault Health: {plan.health_score_before}/100 "
+            f"({plan.actionable_count} actionable of {plan.total_credentials} credential(s))"
+        )
+        if not plan.items:
+            click.secho("No credentials meet the selected severity threshold.", fg="green")
+            return
+        for item in plan.items:
+            sev_color = "red" if item.severity in ("critical", "high") else ("yellow" if item.severity == "medium" else "cyan")
+            sev_badge = click.style(f"[{item.severity.upper()} {item.priority_score:>3}]", fg=sev_color)
+            click.echo(
+                f"  {sev_badge} {item.handle}  {item.site_name:<18}  {item.username_masked:<22}  "
+                f"({item.recommended_action}) — {'; '.join(item.reasons)}"
+            )
+    finally:
+        enc_vault.lock()
+
+
+@main.command("auto-rotate")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option(
+    "--min-severity",
+    type=click.Choice(["critical", "high", "medium", "low"]),
+    default="high",
+    show_default=True,
+)
+@click.option("--limit", default=None, type=int, help="Maximum number of credentials to rotate in this campaign.")
+@click.option(
+    "--provider",
+    type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
+    default="hybrid",
+    show_default=True,
+)
+@click.option("--model", default=None, help="Model name for gemini or local provider.")
+@click.option("--base-url", default="http://127.0.0.1:11434/v1", help="Base URL for local OpenAI provider.")
+@click.option("--headless/--headed", default=True, show_default=True)
+@click.option("--dry-run", is_flag=True)
+@click.option("--no-verify-relogin", is_flag=True)
+@click.option("--verify-hibp", is_flag=True, help="Check generated candidates against HIBP k-anonymity.")
+@click.option("--length", default=24, show_default=True, type=click.IntRange(8, 128))
+@click.option("--no-symbols", is_flag=True)
+@click.option("--max-steps", default=20, show_default=True, type=click.IntRange(4, 50))
+@click.option("--stop-on-error", is_flag=True, help="Stop campaign after the first aborted/failed credential.")
+@click.option("--json-out", is_flag=True, help="Print BatchRemediationReport JSON only.")
+@_handle_cli_errors
+def auto_rotate(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    min_severity: SeverityLevel,
+    limit: Optional[int],
+    provider: str,
+    model: Optional[str],
+    base_url: str,
+    headless: bool,
+    dry_run: bool,
+    no_verify_relogin: bool,
+    verify_hibp: bool,
+    length: int,
+    no_symbols: bool,
+    max_steps: int,
+    stop_on_error: bool,
+    json_out: bool,
+) -> None:
+    """Autonomously triage and rotate at-risk credentials in priority order."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    try:
+        llm_factory = _make_llm_factory(provider, model, base_url)
+        orchestrator = RemediationOrchestrator(
+            broker,
+            llm_factory,
+            headless=headless,
+            hitl_handler=_terminal_hitl_handler,
+        )
+        policy = PasswordPolicy(length=length, include_symbols=not no_symbols)
+
+        def _print_progress(ev: RotationProgressEvent) -> None:
+            if not json_out:
+                step_tag = f"[{ev.step}/{ev.max_steps}] " if ev.max_steps else ""
+                click.echo(f"  {ev.handle} {step_tag}{ev.stage}: {ev.message}", err=True)
+
+        report = asyncio.run(
+            orchestrator.execute_plan(
+                min_severity=min_severity,
+                limit=limit,
+                policy=policy,
+                dry_run=dry_run,
+                verify_relogin=not no_verify_relogin,
+                verify_hibp=verify_hibp,
+                max_steps=max_steps,
+                stop_on_error=stop_on_error,
+                on_progress=_print_progress,
+            )
+        )
+        if json_out:
+            click.echo(json.dumps(report.model_dump(), indent=2))
+            return
+        click.secho(
+            f"Campaign complete: attempted={report.attempted}, rotated={report.rotated}, "
+            f"dry_run={report.dry_run}, aborted={report.aborted}, failed={report.failed}, "
+            f"skipped={report.skipped} | Health Score: {report.health_score_before} -> {report.health_score_after}",
+            fg="green" if report.failed == 0 else "yellow",
         )
     finally:
         enc_vault.lock()
@@ -655,8 +817,8 @@ def daemon(
 @click.option("--port", default=8765, show_default=True, type=int)
 @click.option(
     "--provider",
-    type=click.Choice(["deterministic", "gemini", "local"]),
-    default="deterministic",
+    type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
+    default="hybrid",
     show_default=True,
 )
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
