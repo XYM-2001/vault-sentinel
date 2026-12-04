@@ -1,28 +1,132 @@
+<div align="center">
+
 # Vault Sentinel
 
-**Zero-knowledge AI password protection, leak detection, and automated rotation agent.**
+**Zero-Knowledge AI Password Protection, Leak Detection & Automated Rotation Agent**
 
-Vault Sentinel detects compromised, weak, and reused passwords and automates rotating them through real web forms—while ensuring **the LLM never sees your passwords, usernames, or master passphrase**.
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![Zero-Knowledge Blind-LLM](https://img.shields.io/badge/Security-Blind--LLM%20Boundary-10b981?style=flat-square)](#system-architecture)
+[![Argon2id + AES-256-GCM](https://img.shields.io/badge/Crypto-Argon2id%20%2B%20AES--256--GCM-0284c7?style=flat-square)](SECURITY.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
+
+[Architecture](#system-architecture) •
+[Rotation Flow](#blind-rotation-flow) •
+[Features](#key-features) •
+[Quickstart](#quickstart) •
+[CLI Reference](#cli-reference) •
+[Security](SECURITY.md) •
+[System Design](docs/ARCHITECTURE.md)
+
+</div>
+
+---
+
+**Vault Sentinel** detects compromised, reused, weak, and stale passwords and automates rotating them through real web forms—while enforcing a strict **Zero-Knowledge / Blind-LLM security boundary** so **no LLM, audit log, CLI listing, or web dashboard ever sees your plaintext passwords, usernames, OTP codes, or master passphrase**.
+
+> [!IMPORTANT]
+> Plaintext credentials remain sealed inside an **Argon2id + AES-256-GCM** encrypted local vault and are injected directly into Playwright browser form inputs only after strict HTTPS and `allowed_domains` anti-phishing verification.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph SURFACES["Control Surfaces (Blind Metadata Only)"]
+        CLI["Click CLI"]
+        DASH["Local Dashboard (127.0.0.1 · Strict CSP)"]
+        DAEMON["SentinelDaemon (Background Monitor)"]
+    end
+
+    subgraph UNTRUSTED["Untrusted Reasoning Zone (Zero Secrets)"]
+        GEMINI["Gemini Interactions API (store=False)"]
+        LOCAL_LLM["Local OpenAI API (Ollama / LM Studio)"]
+        RULES["Deterministic Rule Planner (Offline)"]
+    end
+
+    FW["RedactionFirewall + BlindCredentialView (Opaque Handles Only)"]
+
+    subgraph TRUSTED["Trusted Local Vault & Broker Zone"]
+        BROKER["SecretBroker (Domain Pinning + Two-Phase Rotation)"]
+        AGENT["BlindRotationAgent (Tool Loop + Clean Relogin Check)"]
+        BROWSER["BlindBrowserSession (Playwright Direct fill())"]
+        VAULT["LocalEncryptedVault (Argon2id + AES-256-GCM 0o600)"]
+        ADAPTERS["KeePassXC / Bitwarden Adapters & Multi-CSV Importer"]
+        DETECTORS["Detectors: HIBP k-Anonymity · Blind HMAC Hygiene · Email Alerts"]
+        AUDIT["TamperEvidentAuditLog (SHA-256 Hash Chain)"]
+    end
+
+    SITE["Target Websites (HTTPS Pinned Domains)"]
+
+    CLI --> BROKER
+    DASH --> BROKER
+    DAEMON --> DETECTORS
+
+    AGENT <-->|"Scrubbed DOM & Tool Calls"| FW
+    FW <-->|"Opaque cred_... Handles"| GEMINI
+    FW <-->|"Opaque cred_... Handles"| LOCAL_LLM
+    FW <-->|"Opaque cred_... Handles"| RULES
+
+    BROKER --> FW
+    FW --> DASH
+    FW --> AUDIT
+
+    AGENT --> BROKER
+    AGENT --> BROWSER
+    BROKER -->|"Plaintext After Host Pin Check"| BROWSER
+    BROWSER <-->|"Direct Form Fill"| SITE
+
+    BROKER --> VAULT
+    BROKER --> ADAPTERS
+    DETECTORS --> VAULT
+
+    style UNTRUSTED fill:#2b1d1d,stroke:#ef4444,color:#f8fafc
+    style FW fill:#2b2416,stroke:#f59e0b,color:#f8fafc
+    style TRUSTED fill:#132620,stroke:#10b981,color:#f8fafc
+    style SURFACES fill:#162230,stroke:#38bdf8,color:#f8fafc
+```
+
+For the full system design—including the two-phase state machine, leak-detection pipeline, vault envelope specification, and module map—see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+---
+
+## Blind Rotation Flow
+
+```mermaid
+sequenceDiagram
+    participant Agent as BlindRotationAgent
+    participant Broker as SecretBroker + Vault
+    participant LLM as LLMProvider (Untrusted)
+    participant Browser as BlindBrowserSession
+    participant Site as Target Website
+
+    Agent->>Broker: Stage 24-char CSPRNG pending_password
+    Agent->>Browser: Navigate & inspect visible DOM (never reads .value)
+    Browser-->>LLM: Scrubbed descriptors + opaque handle cred_...
+    LLM-->>Agent: fill_secret(selector, handle, "pending_password")
+    Agent->>Broker: Verify HTTPS + allowed_domains host pin
+    Broker->>Browser: Inject secret directly into Playwright fill()
+    Browser->>Site: Submit password change (pauses for HITL on 2FA/CAPTCHA)
+    Agent->>Browser: Verify re-login in a fresh browser context
+    Agent->>Broker: Commit rotation (archive old password to history)
+```
+
+---
 
 ## Key Features
 
-- **Blind-LLM Security Boundary**: The reasoning agent operates strictly on opaque handles (`cred_...`), masked usernames (`d***@example.com`), pinned domains, and scrubbed page metadata. Plaintext credentials are injected directly into Playwright `fill()` calls inside the trusted `SecretBroker` layer.
-- **Argon2id + AES-256-GCM Encrypted Vault**: Local encrypted vault (`0o600` permissions, atomic `fsync` + replace, thread-safe `RLock`, nested `batch_write()`, and master passphrase `rekey`) with Chrome/Google Password Manager/Bitwarden/Firefox CSV import (`--shred-source` secure deletion) and pluggable adapters for **KeePassXC** and **Bitwarden**.
-- **Multi-Source Leak Detection**:
-  - **HIBP k-Anonymity API**: Sends only the first 5 characters of an uppercase SHA-1 hash prefix (with `Add-Padding: true`, bounded retries, and concurrent unique-prefix prefetch).
-  - **Blind Hygiene Audit**: Detects reused passwords via keyed HMAC-SHA-256 fingerprints, short passwords, low Shannon entropy, predictable keyboard/sequential patterns, and stale credentials.
-  - **Google Alert / Breach Email Parser**: Parses exported `.eml` / `.mbox` alerts (or optional read-only IMAP) locally, extracting affected domains while stripping recipient addresses and message bodies.
-- **Anti-Phishing & Two-Phase Rotation**: Enforces HTTPS and exact/subdomain pinning on `allowed_domains`, verifies re-login (including two-step login flows) in a clean browser context before committing rotation, and preserves `password_history` / `abandoned_candidates` to prevent lockouts.
-- **Human-in-the-Loop (HITL) for 2FA & CAPTCHA**: Automatically pauses and notifies the user when MFA, OTP, or CAPTCHA challenges appear—never attempts to bypass security gates.
-- **Pluggable LLM Backends**:
-  - **Gemini Interactions API** (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature continuity)
-  - **Local OpenAI-compatible** (Ollama / LM Studio / vLLM — 100% offline)
-  - **Deterministic Rule Planner** (zero-API-key offline fallback & E2E verification)
-- **Hardened Local-Only Web Dashboard & Background Daemon**: Loopback-bound FastAPI UI with strict `Content-Security-Policy` (`script-src 'self'`), cross-site `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token` auth, live rotation progress & automatic HITL prompts, write-only credential CRUD/import modals, and tamper-evident hash-chained audit logs.
+| Area | Capabilities |
+| --- | --- |
+| **Blind-LLM Security Boundary** | Reasoning agents receive only opaque handles (`cred_...`), masked usernames (`a***@example.com`), pinned domains, and scrubbed DOM metadata. `RedactionFirewall` strips raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped secret variants before any data leaves the trusted zone. |
+| **Encrypted Local Vault & Adapters** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `fsync` + `os.replace`, `RLock` thread safety, nested `batch_write()`, master passphrase `rekey`, and pluggable **KeePassXC** / **Bitwarden** CLI adapters. |
+| **Multi-Manager CSV Import** | Imports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports (via CLI or in-memory via dashboard) with deduplication, URL normalization, and `--shred-source` secure deletion. |
+| **Multi-Source Leak Detection** | **HIBP k-Anonymity** (5-char SHA-1 prefix only, `Add-Padding: true`, retries, concurrent unique-prefix prefetch), **Blind Hygiene Audit** (keyed HMAC-SHA-256 reuse, entropy, predictable patterns, age), and **Google Alert / Breach Email Parser** (`.eml`/`.mbox`/IMAP with local PII stripping). |
+| **Anti-Phishing & Two-Phase Rotation** | Enforces HTTPS and exact/subdomain pinning on `allowed_domains` across redirects and post-MFA transitions; verifies 1-step & 2-step re-login in a clean browser context before committing; archives prior/abandoned passwords to prevent lockouts. |
+| **Human-in-the-Loop (HITL)** | Automatically pauses on MFA/2FA/OTP or CAPTCHA gates and surfaces prompts in the CLI or live dashboard—never attempts to bypass security controls. |
+| **Pluggable LLM Planners** | **Gemini Interactions API** (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature continuity), **Local OpenAI-compatible** (Ollama / LM Studio / vLLM), and **Deterministic Rule Planner** (100% offline). |
+| **Hardened Local Dashboard** | Loopback-only (`127.0.0.1` / `localhost`) FastAPI console with strict `Content-Security-Policy` (`script-src 'self'`), cross-site `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, Vault Health Score ring, write-only CRUD/import modals, and tamper-evident audit timeline. |
 
-## Architecture
-
-See [SECURITY.md](SECURITY.md) for the complete cryptographic specification, trust boundary diagram, and anti-exfiltration controls.
+---
 
 ## Installation
 
@@ -36,9 +140,11 @@ python3 -m playwright install chromium
 pip install -e ".[gemini]"
 ```
 
+---
+
 ## Quickstart
 
-### 1. Initialize your encrypted vault, manage entries, & check status
+### 1. Initialize Vault, Import Credentials, & Inspect Status
 
 ```bash
 vault-sentinel init --vault ~/.vault-sentinel/default.vault
@@ -49,27 +155,27 @@ vault-sentinel rekey --vault ~/.vault-sentinel/default.vault
 vault-sentinel status --vault ~/.vault-sentinel/default.vault
 ```
 
-### 2. Scan for leaks, reuse, and breach alerts
+### 2. Scan for Breaches, Reuse, Hygiene Issues, & Email Alerts
 
 ```bash
-# Run HIBP k-anonymity + blind hygiene audit (+ optional local .eml alerts folder)
+# Run HIBP k-anonymity + blind hygiene audit (+ optional local .eml/.mbox folder)
 vault-sentinel scan --vault ~/.vault-sentinel/default.vault --alerts-dir ~/alerts-eml/
 
 # Parse a single exported Google Security / Password Checkup .eml file
 vault-sentinel parse-alert ~/alerts-eml/alert.eml --vault ~/.vault-sentinel/default.vault
 ```
 
-### 3. Rotate a compromised credential (Blind Agent)
+### 3. Rotate a Compromised Credential (Blind Agent)
 
 ```bash
-# Offline deterministic planner (no external API needed)
+# Offline deterministic planner (no API key required)
 vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider deterministic --verify-hibp
 
-# Gemini Interactions API (requires GEMINI_API_KEY, uses store=False)
+# Gemini Interactions API (store=False, stateless thought signature continuity)
 export GEMINI_API_KEY="your-key"
 vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider gemini
 
-# 100% local LLM via Ollama
+# 100% local LLM via Ollama / LM Studio
 vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider local --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
 ```
 
@@ -77,9 +183,9 @@ vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault 
 
 ```bash
 vault-sentinel dashboard --vault ~/.vault-sentinel/default.vault --port 8765 --provider deterministic
-# Opens exclusively on http://127.0.0.1:8765/ (session token embedded via meta tag)
+# Serves exclusively on http://127.0.0.1:8765/ (session token embedded via meta tag)
 
-# Or run background scanning / generate a systemd user unit
+# Background leak monitoring & systemd --user unit generation
 vault-sentinel daemon --vault ~/.vault-sentinel/default.vault --interval 3600
 vault-sentinel systemd-unit --interval 3600
 ```
@@ -90,11 +196,75 @@ vault-sentinel systemd-unit --interval 3600
 vault-sentinel verify-audit --audit-log ~/.vault-sentinel/audit.jsonl
 ```
 
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `vault-sentinel init` | Create a new Argon2id + AES-256-GCM encrypted vault (`0o600`). |
+| `vault-sentinel add` | Add a credential interactively or via `--password-env` (never echoes secrets). |
+| `vault-sentinel edit <handle>` | Update site name, login/change URLs, pinned domains, or non-secret notes. |
+| `vault-sentinel remove <handle>` | Delete an entry and reconcile unused secrets out of `RedactionFirewall`. |
+| `vault-sentinel rekey` | Re-encrypt the vault with a new master passphrase and fresh Argon2id salt. |
+| `vault-sentinel list` | Display risk-sorted blind credential views (`--filter`, `--json-out`). |
+| `vault-sentinel import-csv <path>` | Import Chrome/Google/Bitwarden/Firefox CSV with optional `--shred-source`. |
+| `vault-sentinel scan` | Run HIBP k-anonymity, blind hygiene audit, and local alert directory scan. |
+| `vault-sentinel parse-alert <eml>` | Strip PII from an `.eml` breach alert and flag matching vault handles. |
+| `vault-sentinel rotate <handle>` | Run blind Playwright password rotation (`--provider`, `--dry-run`, `--verify-hibp`, `--length`). |
+| `vault-sentinel dashboard` | Launch loopback-only FastAPI dashboard (`--provider`, `--no-hibp`, `--open`). |
+| `vault-sentinel daemon` | Run periodic background scanning (`--interval`, `--once`, `--alerts-dir`). |
+| `vault-sentinel status` | Inspect vault posture score, audit chain integrity, Playwright, and LLM readiness. |
+| `vault-sentinel systemd-unit` | Print a ready-to-use `systemd --user` service unit for `daemon`. |
+| `vault-sentinel verify-audit` | Recompute and verify the SHA-256 hash chain of `audit.jsonl`. |
+
+> [!TIP]
+> Set `VAULT_SENTINEL_VAULT`, `VAULT_SENTINEL_AUDIT_LOG`, or `VAULT_SENTINEL_PASSPHRASE` in your environment to avoid repeating path flags across commands.
+
+---
+
+## Repository Structure
+
+```text
+vault-sentinel/
+├── docs/
+│   └── ARCHITECTURE.md          # Full system design, state machines & data flow graphs
+├── scripts/
+│   └── check_no_pii.py          # Repository privacy & secret scanner
+├── src/vault_sentinel/
+│   ├── agent.py                 # BlindRotationAgent orchestration & re-login verification
+│   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
+│   ├── broker.py                # SecretBroker (domain pinning & two-phase rotation)
+│   ├── cli.py                   # Click CLI entrypoint
+│   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
+│   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
+│   ├── models.py                # VaultEntry, BlindCredentialView, Health Score models
+│   ├── redaction.py             # RedactionFirewall (multi-encoding secret scrubber)
+│   ├── browser/                 # BlindBrowserSession (Playwright direct injection)
+│   ├── dashboard/               # Loopback FastAPI app + strict-CSP static UI
+│   ├── detectors/               # HIBP k-anonymity, blind hygiene, email alert parser
+│   ├── llm/                     # Gemini Interactions API, Local OpenAI, Deterministic rules
+│   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer
+├── tests/                       # Unit, adversarial zero-knowledge, & Playwright E2E suite
+├── README.md
+└── SECURITY.md                  # Threat model, cryptographic spec, & anti-exfiltration controls
+```
+
+---
+
 ## Verification & Privacy Guard
 
-Run the repository privacy scanner and full test suite (including real headless Playwright E2E and adversarial zero-knowledge exfiltration assertions):
+Run the repository PII/secret guard and full test suite (including headless Playwright Chromium rotation, hostile echo-page redaction, open-redirect blocking, MFA HITL pause/resume, and live dashboard UI E2E tests):
 
 ```bash
 python3 scripts/check_no_pii.py
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Documentation & License
+
+- **System Design & Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Security Architecture & Threat Model**: [SECURITY.md](SECURITY.md)
+- **License**: [MIT](LICENSE)
