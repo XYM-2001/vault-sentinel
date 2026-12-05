@@ -17,6 +17,7 @@ from .base import VaultBackend, derive_domains_from_urls
 
 class ImportSummary(BaseModel):
     imported_count: int
+    updated_count: int = 0
     skipped_duplicates: int
     skipped_invalid: int
     shredded_source: bool = False
@@ -75,14 +76,18 @@ class ChromeCSVImporter:
     def import_csv_text(
         csv_text: str,
         vault: VaultBackend,
+        *,
+        update_existing: bool = False,
     ) -> ImportSummary:
         cleaned_text = csv_text.lstrip("\ufeff")
-        existing_keys: set[tuple[str, str]] = set()
+        existing_by_key: dict[tuple[str, str], str] = {}
         for entry in vault.iter_trusted_entries():
             for domain in entry.allowed_domains or derive_domains_from_urls(entry.login_url):
-                existing_keys.add((domain.lower(), entry.username.lower()))
+                existing_by_key[(domain.lower(), entry.username.lower())] = entry.handle
 
         imported: list[BlindCredentialView] = []
+        imported_count = 0
+        updated_count = 0
         skipped_duplicates = 0
         skipped_invalid = 0
 
@@ -123,10 +128,20 @@ class ChromeCSVImporter:
                     site_name = host
 
                 dedup_key = (host, username.lower())
-                if dedup_key in existing_keys:
-                    skipped_duplicates += 1
+                existing_handle = existing_by_key.get(dedup_key)
+                if existing_handle is not None:
+                    if not update_existing:
+                        skipped_duplicates += 1
+                        continue
+                    existing_entry = vault.get_trusted_entry(existing_handle)
+                    if existing_entry.current_password == password:
+                        skipped_duplicates += 1
+                        continue
+                    vault.prepare_pending_password(existing_handle, password)
+                    updated_view = vault.commit_rotation(existing_handle)
+                    imported.append(updated_view)
+                    updated_count += 1
                     continue
-                existing_keys.add(dedup_key)
 
                 # Never import raw notes verbatim if they might echo secrets; keep short safe label.
                 safe_note = ""
@@ -141,10 +156,13 @@ class ChromeCSVImporter:
                     allowed_domains=derive_domains_from_urls(login_url),
                     notes_redacted=safe_note,
                 )
+                existing_by_key[dedup_key] = view.handle
                 imported.append(view)
+                imported_count += 1
 
         return ImportSummary(
-            imported_count=len(imported),
+            imported_count=imported_count,
+            updated_count=updated_count,
             skipped_duplicates=skipped_duplicates,
             skipped_invalid=skipped_invalid,
             shredded_source=False,
@@ -158,10 +176,11 @@ class ChromeCSVImporter:
         vault: VaultBackend,
         *,
         shred_source: bool = False,
+        update_existing: bool = False,
     ) -> ImportSummary:
         src = pathlib.Path(csv_path)
         csv_text = src.read_text(encoding="utf-8-sig")
-        summary = cls.import_csv_text(csv_text, vault)
+        summary = cls.import_csv_text(csv_text, vault, update_existing=update_existing)
         if shred_source:
             secure_shred_file(src)
             summary.shredded_source = True

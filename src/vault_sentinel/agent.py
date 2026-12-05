@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from .broker import DomainPinningError, SecretBroker
 from .browser.blind_browser import BlindBrowserSession, HitlHandler
@@ -180,60 +181,216 @@ BLIND_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-async def verify_relogin_with_pending(
+@dataclass
+class ReloginVerificationResult:
+    status: Literal["verified", "blocked_hitl", "failed"]
+    blocker: Optional[str] = None
+    url: str = ""
+    reason: str = ""
+
+
+def _pick_login_username_input(inputs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Select the most likely username/email field while skipping navbar search boxes."""
+    best: Optional[dict[str, Any]] = None
+    best_score = -10_000
+    for inp in inputs:
+        if inp.get("disabled"):
+            continue
+        itype = str(inp.get("type") or "").lower()
+        if itype in ("password", "hidden", "checkbox", "radio", "submit", "button", "file", "search"):
+            continue
+        meta = " ".join(
+            [
+                str(inp.get("name") or ""),
+                str(inp.get("id") or ""),
+                str(inp.get("label") or ""),
+                str(inp.get("placeholder") or ""),
+                str(inp.get("autocomplete") or ""),
+                str(inp.get("selector") or ""),
+            ]
+        ).lower()
+        if any(bad in meta for bad in ("search", "query", "filter", "lookup", "coupon", "promo")):
+            continue
+        score = 0
+        if itype == "email":
+            score += 60
+        elif itype in ("text", "tel", "input"):
+            score += 10
+        else:
+            continue
+        auto = str(inp.get("autocomplete") or "").lower()
+        if "username" in auto or "email" in auto:
+            score += 50
+        if any(tok in meta for tok in ("email", "e-mail", "username", "user", "login", "account", "identifier")):
+            score += 35
+        if score > best_score:
+            best_score = score
+            best = inp
+    return best
+
+
+def _pick_login_submit_action(actions: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Select the most likely enabled login submit button, ignoring navbar/non-auth controls."""
+    best: Optional[dict[str, Any]] = None
+    best_score = -10_000
+    for act in actions:
+        if act.get("disabled"):
+            continue
+        tag = str(act.get("tag") or "").lower()
+        atype = str(act.get("type") or "").lower()
+        if tag == "a":
+            continue
+        txt = str(act.get("text") or "").strip().lower()
+        sel = str(act.get("selector") or "").lower()
+        combined = f"{txt} {sel}"
+        if any(
+            bad in combined
+            for bad in (
+                "sign up",
+                "signup",
+                "register",
+                "create account",
+                "forgot",
+                "reset",
+                "cancel",
+                "close",
+                "interview",
+                "store",
+                "menu",
+                "search",
+                "help",
+            )
+        ):
+            continue
+        score = 0
+        if atype == "submit":
+            score += 50
+        elif tag in ("button", "input"):
+            score += 10
+        if any(good in combined for good in ("sign in", "signin", "log in", "login", "continue", "next", "submit")):
+            score += 45
+        if score > best_score:
+            best_score = score
+            best = act
+    return best
+
+
+async def verify_relogin_detailed(
     broker: SecretBroker,
     browser: BlindBrowserSession,
     handle: str,
     login_url: str,
-) -> bool:
-    """Verify in a fresh browser context that username + pending_password succeed."""
+) -> ReloginVerificationResult:
+    """Verify in a fresh browser context that username + pending_password succeed.
+
+    Distinguishes verified login, HITL-blocked login (CAPTCHA/MFA on fresh login),
+    and genuine authentication failure so completed password changes are never
+    silently discarded because of a CAPTCHA or 2FA gate on re-login.
+    """
     ctx, page = await browser.new_clean_page()
     try:
         page_summary = await browser.navigate(login_url, handle, target_page=page)
         if page_summary.get("overlay_detected"):
             page_summary = await browser.dismiss_overlays(handle=handle, target_page=page)
+
+        initial_blocker = page_summary.get("hitl_blocker")
+        if initial_blocker in ("captcha_detected", "mfa_required"):
+            broker.audit_log.log_event(
+                "rotation.relogin_hitl_blocked",
+                handle=handle,
+                details={"blocker": initial_blocker, "url": page_summary.get("url", "")},
+            )
+            return ReloginVerificationResult(
+                status="blocked_hitl",
+                blocker=str(initial_blocker),
+                url=str(page_summary.get("url", "")),
+                reason=f"Fresh-context re-login encountered {initial_blocker}.",
+            )
+
         inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
         pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
-        user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
+        user_inp = _pick_login_username_input(inputs)
 
         # Support two-step login pages during re-login verification
         if pw_inp is None and user_inp is not None:
             await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
-            step1_submit = None
-            for act in page_summary.get("actions", []):
-                txt = str(act.get("text", "")).lower()
-                if act.get("type") == "submit" or (
-                    act.get("tag") == "button"
-                    and any(w in txt for w in ("next", "continue", "sign in", "log in", "submit"))
-                ):
-                    step1_submit = act["selector"]
-                    break
-            if not step1_submit:
-                return False
-            page_summary = await browser.click(step1_submit, handle=handle, target_page=page)
+            step1_act = _pick_login_submit_action(page_summary.get("actions", []))
+            if step1_act is None:
+                return ReloginVerificationResult(
+                    status="failed",
+                    url=str(page_summary.get("url", "")),
+                    reason="No enabled step-1 submit button found during re-login verification.",
+                )
+            page_summary = await browser.click(step1_act["selector"], handle=handle, target_page=page)
+            step1_blocker = page_summary.get("hitl_blocker")
+            if step1_blocker in ("captcha_detected", "mfa_required"):
+                broker.audit_log.log_event(
+                    "rotation.relogin_hitl_blocked",
+                    handle=handle,
+                    details={"blocker": step1_blocker, "url": page_summary.get("url", "")},
+                )
+                return ReloginVerificationResult(
+                    status="blocked_hitl",
+                    blocker=str(step1_blocker),
+                    url=str(page_summary.get("url", "")),
+                    reason=f"Fresh-context re-login encountered {step1_blocker} after step 1.",
+                )
             inputs = [i for i in page_summary.get("inputs", []) if not i.get("disabled")]
             pw_inp = next((i for i in inputs if i.get("type") == "password"), None)
-            user_inp = next((i for i in inputs if i.get("type") in ("email", "text", "tel")), None)
+            user_inp = _pick_login_username_input(inputs)
 
         if pw_inp is None:
-            return False
+            return ReloginVerificationResult(
+                status="failed",
+                url=str(page_summary.get("url", "")),
+                reason="No password input found on login page during re-login verification.",
+            )
 
         if user_inp is not None and not user_inp.get("has_value"):
             await browser.fill_secret(user_inp["selector"], handle, "username", target_page=page)
         await browser.fill_secret(pw_inp["selector"], handle, "pending_password", target_page=page)
 
-        submit_sel = None
-        for act in page_summary.get("actions", []):
-            if act.get("type") == "submit" or act.get("tag") == "button":
-                submit_sel = act["selector"]
-                break
-        if not submit_sel:
-            return False
+        submit_act = _pick_login_submit_action(page_summary.get("actions", []))
+        if submit_act is None:
+            return ReloginVerificationResult(
+                status="failed",
+                url=str(page_summary.get("url", "")),
+                reason="No enabled login submit button found during re-login verification.",
+            )
 
-        after = await browser.click(submit_sel, handle=handle, target_page=page)
+        after = await browser.click(submit_act["selector"], handle=handle, target_page=page)
         notices = " ".join(after.get("notices", [])).lower()
-        if any(bad in notices for bad in ("invalid credentials", "incorrect password", "login failed", "wrong password")):
-            return False
+        if any(
+            bad in notices
+            for bad in (
+                "invalid credentials",
+                "incorrect password",
+                "login failed",
+                "wrong password",
+                "invalid password",
+                "authentication failed",
+            )
+        ):
+            return ReloginVerificationResult(
+                status="failed",
+                url=str(after.get("url", "")),
+                reason="Site reported invalid credentials during re-login verification.",
+            )
+
+        after_blocker = after.get("hitl_blocker")
+        if after_blocker in ("captcha_detected", "mfa_required"):
+            broker.audit_log.log_event(
+                "rotation.relogin_hitl_blocked",
+                handle=handle,
+                details={"blocker": after_blocker, "url": after.get("url", "")},
+            )
+            return ReloginVerificationResult(
+                status="blocked_hitl",
+                blocker=str(after_blocker),
+                url=str(after.get("url", "")),
+                reason=f"Fresh-context re-login encountered {after_blocker} after submitting password.",
+            )
+
         # If the page moved off the login URL or no longer has a login password input, login succeeded.
         has_login_pw = any(i.get("type") == "password" for i in after.get("inputs", []))
         moved = after.get("url", "").rstrip("/") != login_url.rstrip("/")
@@ -243,10 +400,29 @@ async def verify_relogin_with_pending(
                 handle=handle,
                 details={"url": after.get("url", "")},
             )
-            return True
-        return False
+            return ReloginVerificationResult(
+                status="verified",
+                url=str(after.get("url", "")),
+                reason="Clean-context re-login succeeded.",
+            )
+        return ReloginVerificationResult(
+            status="failed",
+            url=str(after.get("url", "")),
+            reason="Login page did not advance after submitting candidate password.",
+        )
     finally:
         await ctx.close()
+
+
+async def verify_relogin_with_pending(
+    broker: SecretBroker,
+    browser: BlindBrowserSession,
+    handle: str,
+    login_url: str,
+) -> bool:
+    """Verify in a fresh browser context that username + pending_password succeed."""
+    result = await verify_relogin_detailed(broker, browser, handle, login_url)
+    return result.status == "verified"
 
 
 class BlindRotationAgent:
@@ -259,11 +435,13 @@ class BlindRotationAgent:
         *,
         headless: bool = True,
         hitl_handler: Optional[HitlHandler] = None,
+        browser_channel: Optional[str] = None,
     ) -> None:
         self.broker = broker
         self.llm = llm
         self.headless = headless
         self.hitl_handler = hitl_handler
+        self.browser_channel = browser_channel
 
     def _emit(
         self,
@@ -340,6 +518,7 @@ class BlindRotationAgent:
                 self.broker,
                 headless=self.headless,
                 hitl_handler=self.hitl_handler,
+                browser_channel=self.browser_channel,
             ) as browser:
                 self._emit(on_progress, handle, "navigating", f"Opening {view.site_name} in blind browser", max_steps=max_steps)
                 initial_page = await browser.navigate(target_url, handle)
@@ -544,6 +723,7 @@ class BlindRotationAgent:
 
                 if completed_success is True:
                     relogin_ok = True
+                    verified_flag = False
                     if verify_relogin:
                         self._emit(
                             on_progress,
@@ -553,7 +733,22 @@ class BlindRotationAgent:
                             step=steps_taken,
                             max_steps=max_steps,
                         )
-                        relogin_ok = await self._verify_relogin(browser, handle, view.login_url)
+                        relogin_res = await verify_relogin_detailed(self.broker, browser, handle, view.login_url)
+                        if relogin_res.status == "verified":
+                            relogin_ok = True
+                            verified_flag = True
+                        elif relogin_res.status == "blocked_hitl" and self.hitl_handler is not None:
+                            hitl_confirm = await browser.request_human_intervention(
+                                handle,
+                                "manual_confirmation",
+                                f"Site confirmed password change, but clean re-login hit {relogin_res.blocker}. "
+                                "Approve to save the new password in your vault, or abort to preserve the old one.",
+                            )
+                            relogin_ok = hitl_confirm.get("status") == "resumed"
+                            verified_flag = False
+                        else:
+                            relogin_ok = False
+                            verified_flag = False
                     if relogin_ok:
                         self.broker.commit_rotation(handle)
                         self._emit(
@@ -568,7 +763,7 @@ class BlindRotationAgent:
                             handle=handle,
                             status="rotated",
                             steps_taken=steps_taken,
-                            verified_relogin=verify_relogin,
+                            verified_relogin=verified_flag,
                             message=completed_summary or "Password rotated and verified.",
                         )
                     self.broker.abort_rotation(handle, reason="relogin_verification_failed")

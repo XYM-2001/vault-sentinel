@@ -16,12 +16,18 @@ import pathlib
 import secrets
 import shutil
 import sys
-from typing import Any, Literal, Optional, TextIO
+from typing import Any, Callable, Literal, Optional, TextIO
+import webbrowser
 
 from . import __version__
-from .agent import verify_relogin_with_pending
+from .agent import verify_relogin_detailed
 from .broker import DomainPinningError, SecretBroker
 from .browser.blind_browser import BlindBrowserSession
+from .clipboard import (
+    ClipboardError,
+    DEFAULT_CLIPBOARD_TTL_SECONDS,
+    EphemeralClipboard,
+)
 from .daemon import SentinelDaemon
 from .detectors.hygiene import PasswordHygieneAuditor
 from .llm.deterministic import DeterministicRuleProvider
@@ -54,17 +60,28 @@ Recommended Workflow:
      `browser_inspect` to navigate through login and change-password flows.
    - If the site rejects the generated password due to length or character restrictions, call
      `rotation_regenerate_candidate` with the adapted constraints and retry.
-4. Human-in-the-Loop (2FA / MFA / CAPTCHA):
+4. Human-in-the-Loop (2FA / MFA / CAPTCHA) & Assisted Fallback:
    - If `hitl_blocker` is `"mfa_required"` or `"captcha_detected"`, STOP and ask the user to
      complete verification directly in the open browser window (never ask the user to paste OTP
      codes into chat and never attempt to bypass CAPTCHAs). Once the user confirms, call
      `browser_inspect` and continue.
+   - If a site rejects Playwright's automated browser (e.g., strict Cloudflare Turnstile,
+     hardware passkeys, banking/SSO gates, or unpinned sibling domains), abort the Playwright
+     session cleanly with `rotation_finish(session_id, success=false)` and call
+     `rotation_assisted_start(handle=...)`. This stages a strong `pending_password`, copies it
+     directly to the user's local OS clipboard (with auto-clear), and opens the site in their
+     real system browser — still with ZERO plaintext exposed to you. Use
+     `rotation_assisted_copy(session_id, slot=...)` if the user needs their current password,
+     username, or new password re-copied locally.
 5. Finish safely:
    - Call `rotation_finish(session_id, success=true, summary=...)` once the site confirms the
-     password change. Vault Sentinel verifies re-login in a fresh browser context before committing
-     the new password and archiving the old password.
+     password change. For Playwright sessions, Vault Sentinel verifies re-login in a fresh
+     browser context before committing the new password and archiving the old password. If
+     fresh-context re-login hits a CAPTCHA/MFA gate (`status="relogin_hitl_blocked"`), the
+     session stays open — confirm with the user that the site showed password change success,
+     then re-call `rotation_finish(session_id, success=true, verify_relogin=false)`.
    - If blocked or canceled, call `rotation_finish(session_id, success=false, summary=...)` to
-     abort cleanly and close the browser while keeping the old password intact."""
+     abort cleanly, clear the clipboard, and close the browser while keeping the old password intact."""
 
 
 def _tool_spec(
@@ -334,8 +351,66 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         read_only=False,
     ),
     _tool_spec(
+        "rotation_assisted_start",
+        "Start a zero-knowledge assisted rotation in the user's real default system browser (ideal for strict CAPTCHA/Turnstile, passkey, banking, or SSO sites). Stages a CSPRNG pending_password inside the vault, copies it directly to the local OS clipboard with auto-clear, and opens the site locally without ever exposing plaintext to the LLM.",
+        {
+            "handle": {"type": "string", "description": "Opaque credential handle to rotate."},
+            "length": {
+                "type": "integer",
+                "minimum": 8,
+                "maximum": 128,
+                "description": "Initial generated password length (defaults to 24).",
+            },
+            "include_symbols": {
+                "type": "boolean",
+                "description": "Include symbols in initial generated password (defaults to true).",
+            },
+            "verify_hibp": {
+                "type": "boolean",
+                "description": "Verify generated candidate against HIBP k-anonymity (defaults to false).",
+            },
+            "copy_to_clipboard": {
+                "type": "boolean",
+                "description": "Copy staged pending_password to local OS clipboard with auto-clear (defaults to true).",
+            },
+            "clipboard_ttl_seconds": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 300,
+                "description": "Seconds before local clipboard auto-clears if unchanged (defaults to 45).",
+            },
+            "open_browser": {
+                "type": "boolean",
+                "description": "Open the pinned change-password or login URL in the user's default system browser (defaults to true).",
+            },
+        },
+        required=["handle"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "rotation_assisted_copy",
+        "Copy a secret slot (pending_password, current_password, or username) from an active rotation session directly to the user's local OS clipboard with auto-clear — never returns plaintext to the LLM.",
+        {
+            "session_id": {"type": "string", "description": "Active rotation session ID."},
+            "slot": {
+                "type": "string",
+                "enum": ["pending_password", "current_password", "username"],
+                "description": "Secret slot to copy locally (defaults to 'pending_password').",
+            },
+            "clipboard_ttl_seconds": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 300,
+                "description": "Seconds before local clipboard auto-clears if unchanged (defaults to 45).",
+            },
+        },
+        required=["session_id"],
+        read_only=True,
+    ),
+    _tool_spec(
         "rotation_finish",
-        "Finish a blind rotation session. When success=true, verifies re-login in a fresh browser context (unless verify_relogin=false), commits the new password, archives the old password, re-audits password reuse, and closes the browser. When success=false, aborts cleanly and preserves the old password.",
+        "Finish a blind or assisted rotation session. When success=true, verifies re-login in a fresh browser context for Playwright sessions (unless verify_relogin=false), commits the new password, archives the old password, re-audits password reuse, clears the ephemeral clipboard, and closes the browser. If fresh-context re-login hits a CAPTCHA/MFA gate, keeps the session open and returns status='relogin_hitl_blocked'. When success=false, aborts cleanly and preserves the old password.",
         {
             "session_id": {"type": "string", "description": "Active rotation session ID."},
             "success": {
@@ -348,7 +423,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "verify_relogin": {
                 "type": "boolean",
-                "description": "Verify username + pending_password in a clean browser context before committing (defaults to true).",
+                "description": "Verify username + pending_password in a clean browser context before committing (defaults to true for Playwright sessions; ignored for assisted sessions).",
             },
         },
         required=["session_id", "success"],
@@ -362,11 +437,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 class ActiveRotationSession:
     session_id: str
     handle: str
-    browser: BlindBrowserSession
+    browser: Optional[BlindBrowserSession]
     policy: PasswordPolicy
+    mode: Literal["playwright", "assisted"] = "playwright"
     verify_hibp: bool = False
     regeneration_count: int = 0
     steps: int = 0
+    clipboard_ttl_seconds: int = DEFAULT_CLIPBOARD_TTL_SECONDS
     started_at: str = field(default_factory=utc_now_iso)
 
 
@@ -378,15 +455,21 @@ class VaultSentinelMCPServer:
         broker: SecretBroker,
         *,
         headless: bool = True,
+        browser_channel: Optional[str] = None,
         default_hibp_enabled: bool = True,
         alerts_dir: Optional[str | pathlib.Path] = None,
         hygiene: Optional[PasswordHygieneAuditor] = None,
+        clipboard: Optional[EphemeralClipboard] = None,
+        system_browser_opener: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.broker = broker
         self.headless = headless
+        self.browser_channel = browser_channel
         self.default_hibp_enabled = default_hibp_enabled
         self.alerts_dir = pathlib.Path(alerts_dir) if alerts_dir else None
         self.hygiene = hygiene or PasswordHygieneAuditor()
+        self.clipboard = clipboard or EphemeralClipboard()
+        self._system_browser_opener: Callable[[str], Any] = system_browser_opener or webbrowser.open_new_tab
         self._sessions: dict[str, ActiveRotationSession] = {}
         self._handle_to_session: dict[str, str] = {}
         self._tool_names = {t["name"] for t in MCP_TOOL_DEFINITIONS}
@@ -405,16 +488,50 @@ class VaultSentinelMCPServer:
             raise ValueError(f"Unknown or closed rotation session_id '{sid}'.")
         return session
 
+    @staticmethod
+    def _require_browser(session: ActiveRotationSession) -> BlindBrowserSession:
+        if session.browser is None:
+            raise ValueError(
+                f"Session '{session.session_id}' is running in assisted system-browser mode (no Playwright tab). "
+                "Use rotation_assisted_copy, rotation_regenerate_candidate, or rotation_finish."
+            )
+        return session.browser
+
+    def _copy_slot_to_clipboard(
+        self,
+        handle: str,
+        slot: Literal["pending_password", "current_password", "username"],
+        ttl_seconds: int,
+    ) -> tuple[bool, int, Optional[str]]:
+        entry = self.broker.vault.get_trusted_entry(handle)
+        if slot == "pending_password":
+            secret_value = entry.pending_password or ""
+            if not secret_value:
+                raise ValueError(f"No pending_password is staged for handle {handle}.")
+        elif slot == "current_password":
+            secret_value = entry.current_password
+        elif slot == "username":
+            secret_value = entry.username
+        else:
+            raise ValueError(f"Unsupported clipboard slot '{slot}'.")
+        try:
+            effective_ttl = self.clipboard.copy_ephemeral(secret_value, ttl_seconds=ttl_seconds)
+            return True, effective_ttl, None
+        except ClipboardError as exc:
+            return False, ttl_seconds, str(exc)
+
     async def _close_session(self, session_id: str, *, abort_reason: Optional[str] = None) -> None:
         session = self._sessions.pop(session_id, None)
         if session is None:
             return
         if self._handle_to_session.get(session.handle) == session_id:
             self._handle_to_session.pop(session.handle, None)
-        try:
-            await session.browser.__aexit__(None, None, None)
-        except Exception:
-            pass
+        self.clipboard.clear_if_matching()
+        if session.browser is not None:
+            try:
+                await session.browser.__aexit__(None, None, None)
+            except Exception:
+                pass
         if abort_reason is not None:
             try:
                 self.broker.abort_rotation(session.handle, reason=abort_reason)
@@ -422,9 +539,10 @@ class VaultSentinelMCPServer:
                 pass
 
     async def close(self) -> None:
-        """Abort any uncommitted active sessions and cleanly shut down Playwright."""
+        """Abort any uncommitted active sessions, clear clipboard, and shut down Playwright."""
         for sid in list(self._sessions.keys()):
             await self._close_session(sid, abort_reason="mcp_server_shutdown")
+        self.clipboard.close()
 
     async def call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> tuple[dict[str, Any], bool]:
         """Execute a blind MCP tool and return (sanitized_payload, is_error)."""
@@ -569,7 +687,11 @@ class VaultSentinelMCPServer:
                     "message": f"Dry-run validated domain pinning and candidate generation for {handle}.",
                 }
 
-            browser = BlindBrowserSession(self.broker, headless=self.headless)
+            browser = BlindBrowserSession(
+                self.broker,
+                headless=self.headless,
+                browser_channel=self.browser_channel,
+            )
             started_browser = False
             try:
                 await browser.__aenter__()
@@ -607,66 +729,186 @@ class VaultSentinelMCPServer:
                 "page": initial_page,
             }
 
+        if name == "rotation_assisted_start":
+            handle = str(args["handle"])
+            if handle in self._handle_to_session:
+                existing_sid = self._handle_to_session[handle]
+                raise ValueError(
+                    f"Rotation session '{existing_sid}' is already active for handle {handle}. "
+                    "Finish or abort it before starting another."
+                )
+
+            view = self.broker.get_credential_view(handle)
+            policy = PasswordPolicy(
+                length=int(args.get("length", 24)),
+                include_symbols=bool(args.get("include_symbols", True)),
+            )
+            verify_hibp = bool(args.get("verify_hibp", False))
+            copy_to_clipboard = bool(args.get("copy_to_clipboard", True))
+            ttl_req = int(args.get("clipboard_ttl_seconds", DEFAULT_CLIPBOARD_TTL_SECONDS))
+            open_browser = bool(args.get("open_browser", True))
+            target_url = view.change_password_url or view.login_url
+
+            self.broker.assert_url_allowed(handle, target_url)
+            prep = self.broker.prepare_rotation(handle, policy, verify_hibp=verify_hibp)
+
+            clipboard_loaded = False
+            effective_ttl = ttl_req
+            clipboard_warning: Optional[str] = None
+            if copy_to_clipboard:
+                clipboard_loaded, effective_ttl, clipboard_warning = self._copy_slot_to_clipboard(
+                    handle, "pending_password", ttl_req
+                )
+
+            browser_opened = False
+            if open_browser:
+                try:
+                    browser_opened = bool(self._system_browser_opener(target_url))
+                except Exception:
+                    browser_opened = False
+
+            session_id = f"rot_{secrets.token_hex(6)}"
+            self._sessions[session_id] = ActiveRotationSession(
+                session_id=session_id,
+                handle=handle,
+                browser=None,
+                policy=policy,
+                mode="assisted",
+                verify_hibp=verify_hibp,
+                clipboard_ttl_seconds=effective_ttl,
+            )
+            self._handle_to_session[handle] = session_id
+            self.broker.audit_log.log_event(
+                "mcp.assisted_rotation_started",
+                handle=handle,
+                details={
+                    "session_id": session_id,
+                    "opened_browser": browser_opened,
+                    "clipboard_loaded": clipboard_loaded,
+                    "clipboard_ttl_seconds": effective_ttl if clipboard_loaded else 0,
+                },
+            )
+            result: dict[str, Any] = {
+                "session_id": session_id,
+                "mode": "assisted",
+                "status": "active",
+                "credential": view.model_dump(),
+                "policy": policy.model_dump(),
+                "prepared": prep,
+                "opened_url": target_url,
+                "browser_opened": browser_opened,
+                "clipboard_loaded": clipboard_loaded,
+                "clipboard_ttl_seconds": effective_ttl if clipboard_loaded else 0,
+                "next_steps": (
+                    "Sign in and change the password in your regular system browser using the new password "
+                    "copied to your clipboard, then confirm so Vault Sentinel can commit it and clear the clipboard. "
+                    "Use rotation_assisted_copy if you need your current password, username, or new password re-copied."
+                ),
+            }
+            if clipboard_warning:
+                result["clipboard_warning"] = clipboard_warning
+            return result
+
+        if name == "rotation_assisted_copy":
+            session = self._get_session(str(args["session_id"]))
+            slot_raw = str(args.get("slot") or "pending_password")
+            if slot_raw not in ("pending_password", "current_password", "username"):
+                raise ValueError(f"Unsupported clipboard slot '{slot_raw}'.")
+            slot_typed: Literal["pending_password", "current_password", "username"] = slot_raw  # type: ignore[assignment]
+            ttl_req = int(args.get("clipboard_ttl_seconds", session.clipboard_ttl_seconds))
+            loaded, effective_ttl, warning = self._copy_slot_to_clipboard(
+                session.handle, slot_typed, ttl_req
+            )
+            self.broker.audit_log.log_event(
+                "mcp.assisted_clipboard_copied",
+                handle=session.handle,
+                details={
+                    "session_id": session.session_id,
+                    "slot": slot_typed,
+                    "clipboard_loaded": loaded,
+                    "clipboard_ttl_seconds": effective_ttl if loaded else 0,
+                },
+            )
+            out: dict[str, Any] = {
+                "session_id": session.session_id,
+                "handle": session.handle,
+                "slot": slot_typed,
+                "clipboard_loaded": loaded,
+                "clipboard_ttl_seconds": effective_ttl if loaded else 0,
+            }
+            if warning:
+                out["clipboard_warning"] = warning
+            return out
+
         if name == "browser_inspect":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             # Re-verify domain pinning even after manual user interactions (e.g. post-MFA redirects).
-            self.broker.assert_url_allowed(session.handle, session.browser.page.url)
-            page = await session.browser.inspect_page(handle=session.handle)
+            self.broker.assert_url_allowed(session.handle, browser.page.url)
+            page = await browser.inspect_page(handle=session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_navigate":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             session.steps += 1
-            page = await session.browser.navigate(str(args["url"]), session.handle)
+            page = await browser.navigate(str(args["url"]), session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_fill_secret":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             slot_raw = str(args["slot"])
             if slot_raw not in ("username", "current_password", "pending_password"):
                 raise ValueError(f"Unsupported secret slot '{slot_raw}'.")
             slot: Literal["username", "current_password", "pending_password"] = slot_raw  # type: ignore[assignment]
             session.steps += 1
-            res = await session.browser.fill_secret(str(args["selector"]), session.handle, slot)
+            res = await browser.fill_secret(str(args["selector"]), session.handle, slot)
             return {"session_id": session.session_id, "handle": session.handle, **res}
 
         if name == "browser_click":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             session.steps += 1
-            page = await session.browser.click(str(args["selector"]), handle=session.handle)
+            page = await browser.click(str(args["selector"]), handle=session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_dismiss_overlays":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             session.steps += 1
-            page = await session.browser.dismiss_overlays(handle=session.handle)
+            page = await browser.dismiss_overlays(handle=session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_probe_well_known":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             session.steps += 1
-            page = await session.browser.probe_well_known_change_password(session.handle)
+            page = await browser.probe_well_known_change_password(session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_press_key":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             session.steps += 1
-            page = await session.browser.press_key(str(args["key"]), handle=session.handle)
+            page = await browser.press_key(str(args["key"]), handle=session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_scroll":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             direction: Literal["down", "up"] = (
                 "up" if str(args.get("direction", "down")).lower() == "up" else "down"
             )
             session.steps += 1
-            page = await session.browser.scroll(direction, handle=session.handle)
+            page = await browser.scroll(direction, handle=session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_wait":
             session = self._get_session(str(args["session_id"]))
+            browser = self._require_browser(session)
             timeout_ms = int(args.get("timeout_ms", 2000))
-            page = await session.browser.wait_for_change(timeout_ms, handle=session.handle)
+            page = await browser.wait_for_change(timeout_ms, handle=session.handle)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "rotation_regenerate_candidate":
@@ -689,12 +931,21 @@ class VaultSentinelMCPServer:
                 verify_hibp=session.verify_hibp,
             )
             session.policy = new_policy
-            return {
+            regen_payload: dict[str, Any] = {
                 "session_id": session.session_id,
                 "regeneration_count": session.regeneration_count,
                 "allowed_symbols": new_policy.allowed_symbols,
                 **res,
             }
+            if session.mode == "assisted":
+                loaded, effective_ttl, warning = self._copy_slot_to_clipboard(
+                    session.handle, "pending_password", session.clipboard_ttl_seconds
+                )
+                regen_payload["clipboard_refreshed"] = loaded
+                regen_payload["clipboard_ttl_seconds"] = effective_ttl if loaded else 0
+                if warning:
+                    regen_payload["clipboard_warning"] = warning
+            return regen_payload
 
         if name == "rotation_finish":
             session = self._get_session(str(args["session_id"]))
@@ -703,45 +954,87 @@ class VaultSentinelMCPServer:
             verify_relogin = bool(args.get("verify_relogin", True))
             handle = session.handle
             steps_taken = session.steps
+            should_close = True
 
             try:
+                self.clipboard.clear_if_matching()
                 if success:
                     view = self.broker.get_credential_view(handle)
-                    relogin_ok = True
-                    if verify_relogin:
-                        relogin_ok = await verify_relogin_with_pending(
-                            self.broker,
-                            session.browser,
-                            handle,
-                            view.login_url,
-                        )
-                    if relogin_ok:
+                    if session.mode == "assisted" or session.browser is None:
                         committed_view = self.broker.commit_rotation(handle)
                         self.hygiene.audit_vault(self.broker.vault)
                         views_after = self.broker.list_credentials()
                         return {
                             "session_id": session.session_id,
+                            "mode": "assisted",
                             "handle": handle,
                             "status": "rotated",
                             "steps_taken": steps_taken,
-                            "verified_relogin": verify_relogin,
+                            "verified_relogin": False,
                             "health_score_after": compute_vault_health_score(views_after),
                             "credential": committed_view.model_dump(),
-                            "message": summary or "Password rotated and verified.",
+                            "message": summary or "Password rotated via assisted system-browser flow and committed.",
                         }
-                    self.broker.abort_rotation(handle, reason="relogin_verification_failed")
+
+                    relogin_verified = False
+                    if verify_relogin:
+                        relogin_res = await verify_relogin_detailed(
+                            self.broker,
+                            session.browser,
+                            handle,
+                            view.login_url,
+                        )
+                        if relogin_res.status == "blocked_hitl":
+                            should_close = False
+                            return {
+                                "session_id": session.session_id,
+                                "mode": session.mode,
+                                "handle": handle,
+                                "status": "relogin_hitl_blocked",
+                                "blocker": relogin_res.blocker,
+                                "steps_taken": steps_taken,
+                                "verified_relogin": False,
+                                "message": (
+                                    f"Clean-context re-login verification hit '{relogin_res.blocker}', "
+                                    "so automatic login verification could not complete. Your staged new password "
+                                    "remains preserved. Confirm with the user that the site confirmed the password "
+                                    "change, then call rotation_finish(session_id, success=true, verify_relogin=false) "
+                                    "to commit — or success=false to abort."
+                                ),
+                            }
+                        if relogin_res.status != "verified":
+                            self.broker.abort_rotation(handle, reason="relogin_verification_failed")
+                            return {
+                                "session_id": session.session_id,
+                                "mode": session.mode,
+                                "handle": handle,
+                                "status": "aborted",
+                                "steps_taken": steps_taken,
+                                "verified_relogin": False,
+                                "message": relogin_res.reason
+                                or "Re-login verification with candidate password failed; previous password preserved.",
+                            }
+                        relogin_verified = True
+
+                    committed_view = self.broker.commit_rotation(handle)
+                    self.hygiene.audit_vault(self.broker.vault)
+                    views_after = self.broker.list_credentials()
                     return {
                         "session_id": session.session_id,
+                        "mode": session.mode,
                         "handle": handle,
-                        "status": "aborted",
+                        "status": "rotated",
                         "steps_taken": steps_taken,
-                        "verified_relogin": False,
-                        "message": "Re-login verification with candidate password failed; previous password preserved.",
+                        "verified_relogin": relogin_verified,
+                        "health_score_after": compute_vault_health_score(views_after),
+                        "credential": committed_view.model_dump(),
+                        "message": summary or "Password rotated and verified.",
                     }
 
                 self.broker.abort_rotation(handle, reason="mcp_agent_aborted")
                 return {
                     "session_id": session.session_id,
+                    "mode": session.mode,
                     "handle": handle,
                     "status": "aborted",
                     "steps_taken": steps_taken,
@@ -749,7 +1042,8 @@ class VaultSentinelMCPServer:
                     "message": summary or "Rotation aborted; previous password preserved.",
                 }
             finally:
-                await self._close_session(session.session_id, abort_reason=None)
+                if should_close:
+                    await self._close_session(session.session_id, abort_reason=None)
 
         raise KeyError(f"Unknown MCP tool: {name}")
 
@@ -890,6 +1184,7 @@ def generate_mcp_client_config(
     passphrase_env: str = "VAULT_SENTINEL_PASSPHRASE",
     passphrase_file: Optional[str] = None,
     headed: bool = True,
+    browser_channel: Optional[str] = None,
     command: Optional[str] = None,
     no_hibp: bool = False,
     alerts_dir: Optional[str] = None,
@@ -909,6 +1204,8 @@ def generate_mcp_client_config(
         args.extend(["--passphrase-env", passphrase_env])
 
     args.append("--headed" if headed else "--headless")
+    if browser_channel and browser_channel != "chromium":
+        args.extend(["--browser-channel", browser_channel])
     if no_hibp:
         args.append("--no-hibp")
     if alerts_dir:

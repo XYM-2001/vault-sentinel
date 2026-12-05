@@ -18,6 +18,7 @@ from ..broker import SecretBroker
 from ..crypto import generate_secure_password
 from ..daemon import SentinelDaemon
 from ..detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
+from ..detectors.hygiene import PasswordHygieneAuditor
 from ..llm.base import LLMProvider
 from ..llm.deterministic import DeterministicRuleProvider
 from ..models import (
@@ -114,6 +115,7 @@ class UpdateCredentialRequest(BaseModel):
 
 class CsvImportRequest(BaseModel):
     csv_text: str = Field(..., min_length=1)
+    update_existing: bool = False
 
 
 class ParseAlertRequest(BaseModel):
@@ -385,21 +387,27 @@ def create_dashboard_app(
     async def api_import_csv(body: CsvImportRequest) -> dict[str, Any]:
         try:
             summary = await asyncio.to_thread(
-                ChromeCSVImporter.import_csv_text,
-                body.csv_text,
-                broker.vault,
+                lambda: ChromeCSVImporter.import_csv_text(
+                    body.csv_text,
+                    broker.vault,
+                    update_existing=body.update_existing,
+                )
             )
         except ValueError as exc:
             safe_err = broker.sanitize_for_llm(str(exc), context="dashboard.import_csv_error")
             raise HTTPException(status_code=400, detail=str(safe_err)) from exc
+        if summary.updated_count > 0:
+            await asyncio.to_thread(PasswordHygieneAuditor().audit_vault, broker.vault)
         broker.sync_firewall()
         broker.audit_log.log_event(
             "vault.csv_imported",
             details={
                 "imported": summary.imported_count,
+                "updated": summary.updated_count,
                 "duplicates": summary.skipped_duplicates,
                 "invalid": summary.skipped_invalid,
                 "shredded": False,
+                "update_existing": body.update_existing,
                 "source": "dashboard",
             },
         )

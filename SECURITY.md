@@ -21,6 +21,7 @@ For full component diagrams, rotation state machines, and module internals, see 
 | **Local Encrypted Vault & `SecretBroker`** | ✅ Encrypted at rest / in-memory | ✅ Encrypted at rest / in-memory | — *(never stored)* | ✅ Key derivation only, zeroed on lock |
 | **Target Website (HTTPS + Pinned Domain)** | ✅ Direct Playwright `fill()` only | ✅ Direct Playwright `fill()` only | ✅ User-entered or HITL `otp:` only | ❌ Never |
 | **Local CLI `export-csv` File (`0o600`)** | ✅ Rotated entries only, auto-shredded | ✅ Exported entries only | ❌ Never | ❌ Never |
+| **Local `EphemeralClipboard` (Assisted Mode)** | ✅ Single copied slot, SHA-256-guarded auto-clear | ✅ Only if user copies `username` slot | ❌ Never | ❌ Never |
 | **AI / LLM Planners & MCP Host** | ❌ Never *(opaque `cred_...` handles)* | ❌ Never *(masked `a***@example.com`)* | ❌ Never | ❌ Never |
 | **Local Web Dashboard & CLI Output** | ❌ Never | ❌ Never *(masked only)* | ❌ Never *(write-only HITL input)* | ❌ Never |
 | **Audit Log (`audit.jsonl`)** | ❌ Never *(scrubbed by firewall)* | ❌ Never *(scrubbed by firewall)* | ❌ Never | ❌ Never |
@@ -92,6 +93,7 @@ flowchart TB
 6. **Zero Server-Side LLM Retention** — `GeminiProvider` defaults to `store=False` on the Gemini Interactions API (replaying encrypted `thought` signatures across stateless turns), and `OpenAICompatibleProvider` supports 100% offline local inference (Ollama / LM Studio / vLLM).
 7. **Loopback-Only Hardened Dashboard** — Binds strictly to `127.0.0.1` / `localhost` / `::1`, blocks `Sec-Fetch-Site: cross-site` and non-loopback `Origin` headers with `HTTP 403`, enforces strict CSP (`script-src 'self'`), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and constant-time per-session `X-Sentinel-Token` authentication.
 8. **Minimized Plaintext CSV Export & Guaranteed Shredding** — `vault-sentinel export-csv` runs strictly inside the trusted local CLI (never exposed via MCP tools or the dashboard), defaults to **rotated-only** entries, writes atomically with `0o600` permissions, locks and zeroes derived vault keys before pausing in `--wait-and-shred` mode, and shreds the CSV (random bytes + zeros + `fsync` + `unlink`) on completion or `Ctrl+C`.
+9. **Ephemeral Hash-Guarded Local Clipboard (Assisted Rotation)** — For sites that block automated browsers (strict CAPTCHAs, hardware passkeys, banking/SSO), `rotation_assisted_start`, `rotation_assisted_copy`, and `vault-sentinel rotate-assisted` copy secrets directly from local Python to the OS clipboard without passing secrets via argv or MCP stdout. `EphemeralClipboard` tracks only the secret's `SHA-256` digest, auto-clears after a bounded TTL (default 45s) only if unchanged, and clears immediately on commit, abort, or shutdown.
 
 ---
 
@@ -108,6 +110,7 @@ flowchart TB
 | **Audit Log Forgery** | Attacker alters or deletes records in `audit.jsonl` | `SHA-256` hash-chained JSONL verified by `verify-audit` and `/api/audit` |
 | **Accidental PII Commit to Repo** | Developer commits `.vault`, `.csv`, `.eml`, keys, or real emails | `scripts/check_no_pii.py` guard enforced in unit tests and CI |
 | **Lingering Plaintext Export CSV** | Temporary Chrome sync CSV left on disk after import | Rotated-only default + `0o600` atomic write + `--wait-and-shred` + `vault-sentinel shred` |
+| **Lingering Clipboard Secret** | Assisted-mode password left in OS clipboard after pasting | `EphemeralClipboard` SHA-256-guarded auto-clear TTL (45s) + immediate wipe on commit/abort/shutdown |
 
 ---
 

@@ -115,12 +115,14 @@ class RemediationOrchestrator:
         hygiene: Optional[PasswordHygieneAuditor] = None,
         headless: bool = True,
         hitl_handler: Optional[HitlHandler] = None,
+        browser_channel: Optional[str] = None,
     ) -> None:
         self.broker = broker
         self.llm_factory = llm_factory
         self.hygiene = hygiene or PasswordHygieneAuditor()
         self.headless = headless
         self.hitl_handler = hitl_handler
+        self.browser_channel = browser_channel
 
     def plan_remediation(
         self,
@@ -200,6 +202,7 @@ class RemediationOrchestrator:
                 self.llm_factory(),
                 headless=self.headless,
                 hitl_handler=self.hitl_handler,
+                browser_channel=self.browser_channel,
             )
             res = await agent.rotate_credential(
                 handle,

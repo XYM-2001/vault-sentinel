@@ -56,7 +56,7 @@ For component diagrams, state machines, and trust boundaries, see **[docs/ARCHIT
 | Area | What You Get |
 | --- | --- |
 | **Zero-Knowledge AI & MCP** | `RedactionFirewall` strips raw, URL, Base64, HTML, and JSON secret variants before any data leaves local memory. Built-in stdio MCP server (`vault-sentinel mcp`) lets **Antigravity (`agy`)** or **Gemini CLI** drive triage and rotation with zero API key. |
-| **Smart Browser Rotation** | Handles 1-step & 2-step logins, adaptive password-policy regeneration, cookie/modal dismissal, W3C `/.well-known/change-password` discovery, pinned same-origin iframes, and human-in-the-loop (HITL) 2FA/CAPTCHA pauses. |
+| **Smart Browser & Assisted Rotation** | Handles 1-step & 2-step logins, adaptive password-policy regeneration, cookie/modal dismissal, W3C `/.well-known/change-password`, pinned iframes, official `--browser-channel chrome\|msedge`, HITL 2FA/CAPTCHA pauses, and **zero-knowledge assisted system-browser rotation** (auto-clearing local clipboard) for strict anti-bot/passkey/banking sites. |
 | **Multi-Source Leak Detection** | Combines **HIBP k-anonymity** (`Add-Padding: true`), **Blind Hygiene Audit** (HMAC reuse, entropy, patterns, age), and local **Breach Alert Email Parsing** (`.eml` / `.mbox` / read-only IMAP) into a `0–100` Vault Health Score. |
 | **Lockout-Safe Vault Storage** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `os.fsync()` + `os.replace()`. Two-phase `pending_password` staging verifies re-login before archiving the old password. |
 | **Chrome, Bitwarden & KeePassXC Sync** | Imports multi-manager CSVs with deduplication and `--shred-source`. Exports rotated entries via `export-csv --wait-and-shred`, or updates **Bitwarden** and **KeePassXC** vaults directly. |
@@ -107,8 +107,11 @@ vault-sentinel plan --min-severity medium
 ### 4. Rotate At-Risk Passwords
 
 ```bash
-# Rotate a single credential handle
+# Rotate a single credential handle (Playwright blind browser)
 vault-sentinel rotate cred_0123456789ab
+
+# Assisted system-browser rotation for strict CAPTCHA / passkey / banking / SSO sites
+vault-sentinel rotate-assisted cred_0123456789ab
 
 # Autonomously rotate all high/critical credentials (hybrid fast-path + LLM escalation)
 vault-sentinel auto-rotate --min-severity high --provider hybrid --verify-hibp
@@ -153,7 +156,7 @@ vault-sentinel export-csv ~/Downloads/chrome-sync.csv --wait-and-shred
 2. **Import into Chrome** — Open `chrome://password-manager/settings` (or `https://passwords.google.com/options`) → **Import passwords** → select `chrome-sync.csv`.
 3. **Auto-shred** — Press **Enter** (or **Ctrl+C**) in your terminal and Vault Sentinel overwrites the temporary CSV with random bytes + zeros, `fsync`s, and deletes it.
 
-You can also filter exports with `--since 2026-12-05`, target specific entries with `--handle <handle>`, export everything with `--all`, or wipe any leftover CSV manually with `vault-sentinel shred <path>`.
+You can also filter exports with `--since 2026-12-05`, target specific entries with `--handle <handle>`, export everything with `--all`, wipe any leftover CSV manually with `vault-sentinel shred <path>`, or pull Chrome-generated updates back into Vault Sentinel with `vault-sentinel import-csv <path> --update-existing --shred-source`.
 
 > [!TIP]
 > Prefer fully automatic sync with no CSV step? Use the built-in **Bitwarden** or **KeePassXC** vault adapters instead.
@@ -175,7 +178,7 @@ vault-sentinel mcp-config --passphrase-file ~/.vault-sentinel/passphrase.txt
 Paste the printed `mcpServers` block into your MCP client config and prompt in plain English:
 > *"Scan my vault, show my Vault Health Score and top at-risk accounts, and rotate the highest-risk credential."*
 
-When a site requires 2FA/MFA or a CAPTCHA, the browser pauses so you can complete verification directly in the open Chromium window—never paste OTP codes into chat.
+When a site requires 2FA/MFA or a CAPTCHA, the browser pauses so you can complete verification directly in the open Chromium window—never paste OTP codes into chat. If a site blocks automated browsers altogether (such as strict Cloudflare Turnstile, hardware passkeys, or banking portals), the MCP server switches cleanly to **assisted system-browser rotation** (`rotation_assisted_start` / `rotation_assisted_copy`), copying your newly generated password directly to your local auto-clearing clipboard and opening the site in your regular browser—still with zero plaintext exposed to the AI.
 
 ---
 
@@ -218,7 +221,7 @@ sequenceDiagram
 ### Import, Export & Shredding
 | Command | Description |
 | --- | --- |
-| `vault-sentinel import-csv <path>` | Import Chrome, Google Password Manager, Bitwarden, or Firefox CSV (`--shred-source`). |
+| `vault-sentinel import-csv <path>` | Import Chrome, Google Password Manager, Bitwarden, or Firefox CSV (`--shred-source`, `--update-existing`). |
 | `vault-sentinel export-csv <path>` | Export rotated (or `--all` / `--handle` / `--since`) entries to Chrome CSV (`0o600`, `--wait-and-shred`). |
 | `vault-sentinel shred <path>` | Securely overwrite with random bytes & zeros, `fsync`, and delete a sensitive file. |
 
@@ -232,8 +235,9 @@ sequenceDiagram
 ### Password Rotation
 | Command | Description |
 | --- | --- |
-| `vault-sentinel rotate <handle>` | Run blind Playwright rotation (`--provider`, `--dry-run`, `--verify-hibp`, `--length`). |
-| `vault-sentinel auto-rotate` | Autonomously triage and batch-rotate at-risk credentials (`--min-severity`, `--limit`, `--provider`). |
+| `vault-sentinel rotate <handle>` | Run blind Playwright rotation (`--provider`, `--browser-channel`, `--dry-run`, `--verify-hibp`, `--length`). |
+| `vault-sentinel rotate-assisted <handle>` | Rotate in your real system browser with an auto-clearing local clipboard (`--clipboard-ttl`, `--custom-password`). |
+| `vault-sentinel auto-rotate` | Autonomously triage and batch-rotate at-risk credentials (`--min-severity`, `--limit`, `--provider`, `--browser-channel`). |
 
 ### MCP, Dashboard, Daemon & Audit
 | Command | Description |
@@ -260,7 +264,8 @@ vault-sentinel/
 │   ├── agent.py                 # BlindRotationAgent orchestration, tool loop & relogin check
 │   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
 │   ├── broker.py                # SecretBroker (domain pinning, two-phase & adaptive regen)
-│   ├── cli.py                   # Click CLI entrypoint (21 commands)
+│   ├── cli.py                   # Click CLI entrypoint (22 commands)
+│   ├── clipboard.py             # EphemeralClipboard (SHA-256-guarded auto-clearing local clipboard)
 │   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
 │   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
 │   ├── mcp_server.py            # Zero-knowledge stdio MCP server for Antigravity / MCP hosts

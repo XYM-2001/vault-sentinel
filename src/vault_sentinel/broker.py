@@ -114,8 +114,14 @@ class SecretBroker:
                 handle=handle,
                 details={"blocked_host": host, "allowed_domains": view.allowed_domains},
             )
+            hint = ""
+            if host:
+                hint = (
+                    f" If '{host}' is a legitimate sibling domain for this account, add it via "
+                    f"'vault-sentinel edit {handle} --allowed-domain {host}' or use assisted system-browser rotation."
+                )
             raise DomainPinningError(
-                f"URL '{url}' is outside pinned domains {view.allowed_domains} for {handle}."
+                f"URL '{url}' is outside pinned domains {view.allowed_domains} for {handle}.{hint}"
             )
 
     def prepare_rotation(

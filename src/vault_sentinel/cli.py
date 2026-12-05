@@ -15,10 +15,12 @@ import click
 from .agent import BlindRotationAgent
 from .audit import TamperEvidentAuditLog
 from .broker import DomainPinningError, SecretBroker
+from .clipboard import ClipboardError, EphemeralClipboard
 from .crypto import DEFAULT_KDF, FAST_TEST_KDF, VaultAuthError
 from .daemon import SentinelDaemon, generate_systemd_unit
 from .dashboard.app import assert_loopback_host, create_dashboard_app, run_dashboard
 from .detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
+from .detectors.hygiene import PasswordHygieneAuditor
 from .llm.base import LLMProvider
 from .llm.deterministic import DeterministicRuleProvider
 from .llm.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider
@@ -440,6 +442,11 @@ def list_cmd(
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
 @click.option("--shred-source", is_flag=True, help="Securely overwrite and delete CSV after import.")
+@click.option(
+    "--update-existing",
+    is_flag=True,
+    help="Rotate existing matching (domain, username) entries when the CSV has a newer password.",
+)
 @_handle_cli_errors
 def import_csv(
     csv_path: str,
@@ -447,22 +454,32 @@ def import_csv(
     audit_log: str,
     passphrase_env: Optional[str],
     shred_source: bool,
+    update_existing: bool,
 ) -> None:
     """Import Chrome / Google Password Manager / Bitwarden / Firefox CSV export."""
     enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
     try:
-        summary = ChromeCSVImporter.import_csv(csv_path, enc_vault, shred_source=shred_source)
+        summary = ChromeCSVImporter.import_csv(
+            csv_path,
+            enc_vault,
+            shred_source=shred_source,
+            update_existing=update_existing,
+        )
+        if summary.updated_count > 0:
+            PasswordHygieneAuditor().audit_vault(enc_vault)
         broker.audit_log.log_event(
             "vault.csv_imported",
             details={
                 "imported": summary.imported_count,
+                "updated": summary.updated_count,
                 "duplicates": summary.skipped_duplicates,
                 "invalid": summary.skipped_invalid,
                 "shredded": summary.shredded_source,
+                "update_existing": update_existing,
             },
         )
         click.echo(
-            f"Imported {summary.imported_count} credential(s) "
+            f"Imported {summary.imported_count} credential(s), updated {summary.updated_count} "
             f"(skipped duplicates={summary.skipped_duplicates}, invalid={summary.skipped_invalid}, "
             f"shredded={summary.shredded_source})."
         )
@@ -725,6 +742,12 @@ def parse_alert(
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
 @click.option("--base-url", default="http://127.0.0.1:11434/v1", help="Base URL for local OpenAI provider.")
 @click.option("--headless/--headed", default=True, show_default=True)
+@click.option(
+    "--browser-channel",
+    type=click.Choice(["chromium", "chrome", "msedge"]),
+    default=None,
+    help="Playwright browser channel (defaults to bundled Chromium or VAULT_SENTINEL_BROWSER_CHANNEL).",
+)
 @click.option("--dry-run", is_flag=True)
 @click.option("--no-verify-relogin", is_flag=True)
 @click.option("--verify-hibp", is_flag=True, help="Check generated candidate against HIBP k-anonymity.")
@@ -742,6 +765,7 @@ def rotate(
     model: Optional[str],
     base_url: str,
     headless: bool,
+    browser_channel: Optional[str],
     dry_run: bool,
     no_verify_relogin: bool,
     verify_hibp: bool,
@@ -759,6 +783,7 @@ def rotate(
             llm,
             headless=headless,
             hitl_handler=_terminal_hitl_handler,
+            browser_channel=browser_channel,
         )
         policy = PasswordPolicy(length=length, include_symbols=not no_symbols)
 
@@ -788,6 +813,148 @@ def rotate(
             fg=color,
         )
     finally:
+        enc_vault.lock()
+
+
+@main.command("rotate-assisted")
+@click.argument("handle")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--length", default=24, show_default=True, type=click.IntRange(8, 128), help="Generated password length.")
+@click.option("--no-symbols", is_flag=True, help="Exclude symbols when generating candidate password.")
+@click.option("--verify-hibp", is_flag=True, help="Check generated candidate against HIBP k-anonymity.")
+@click.option(
+    "--clipboard-ttl",
+    default=45,
+    show_default=True,
+    type=click.IntRange(5, 300),
+    help="Seconds before local clipboard auto-clears if unchanged.",
+)
+@click.option("--no-open", is_flag=True, help="Do not launch the default system browser automatically.")
+@click.option(
+    "--custom-password",
+    is_flag=True,
+    help="Enter a custom new password (hidden prompt) instead of generating one (e.g., generated by Chrome).",
+)
+@_handle_cli_errors
+def rotate_assisted(
+    handle: str,
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    length: int,
+    no_symbols: bool,
+    verify_hibp: bool,
+    clipboard_ttl: int,
+    no_open: bool,
+    custom_password: bool,
+) -> None:
+    """Rotate a credential in your real system browser with an auto-clearing local clipboard."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    clipboard = EphemeralClipboard()
+    staged = False
+    finished = False
+    try:
+        view = broker.get_credential_view(handle)
+        target_url = view.change_password_url or view.login_url
+        broker.assert_url_allowed(handle, target_url)
+        policy = PasswordPolicy(length=length, include_symbols=not no_symbols)
+
+        if custom_password:
+            new_pw = click.prompt("New password to record", hide_input=True, confirmation_prompt=True)
+            if not new_pw:
+                raise click.ClickException("New password cannot be empty.")
+            broker.firewall.register(new_pw)
+            enc_vault.prepare_pending_password(handle, new_pw)
+            broker.audit_log.log_event(
+                "rotation.prepared",
+                handle=handle,
+                details={"length": len(new_pw), "custom": True, "mode": "assisted"},
+            )
+            staged = True
+        else:
+            broker.prepare_rotation(handle, policy, verify_hibp=verify_hibp)
+            staged = True
+
+        def _copy_slot(slot: str) -> None:
+            entry = enc_vault.get_trusted_entry(handle)
+            if slot == "new":
+                val = entry.pending_password or ""
+                label = "new password"
+            elif slot == "old":
+                val = entry.current_password
+                label = "current password"
+            else:
+                val = entry.username
+                label = "username"
+            try:
+                eff = clipboard.copy_ephemeral(val, ttl_seconds=clipboard_ttl)
+                click.secho(f"Copied {label} to local clipboard (auto-clears in {eff}s).", fg="cyan")
+            except ClipboardError as exc:
+                click.secho(f"Clipboard unavailable: {exc}", fg="yellow")
+
+        click.echo(f"Assisted rotation for {view.handle} ({view.site_name}, user={view.username_masked})")
+        click.echo(f"Target URL: {target_url}")
+        if not no_open:
+            click.launch(target_url)
+        if not custom_password:
+            _copy_slot("new")
+
+        if custom_password:
+            if click.confirm("Commit this new password to your encrypted vault now?", default=True):
+                broker.commit_rotation(handle)
+                PasswordHygieneAuditor().audit_vault(enc_vault)
+                score = compute_vault_health_score(broker.list_credentials())
+                finished = True
+                click.secho(
+                    f"Committed custom rotation for {handle} (old password archived). Vault Health: {score}/100.",
+                    fg="green",
+                )
+            else:
+                broker.abort_rotation(handle, reason="assisted_cli_aborted")
+                finished = True
+                click.secho(f"Aborted rotation for {handle}; previous password preserved.", fg="yellow")
+            return
+
+        while True:
+            action = click.prompt(
+                "Action: [n]ew pw copy, [o]ld pw copy, [u]sername copy, [r]egenerate, [d]one (save), [a]bort",
+                default="d",
+            ).strip().lower()
+            if action in ("n", "new"):
+                _copy_slot("new")
+            elif action in ("o", "old"):
+                _copy_slot("old")
+            elif action in ("u", "user", "username"):
+                _copy_slot("user")
+            elif action in ("r", "regen", "regenerate"):
+                broker.regenerate_candidate(handle, policy, reason="assisted_cli_regenerate", verify_hibp=verify_hibp)
+                _copy_slot("new")
+            elif action in ("d", "done", "save", "commit"):
+                broker.commit_rotation(handle)
+                PasswordHygieneAuditor().audit_vault(enc_vault)
+                score = compute_vault_health_score(broker.list_credentials())
+                finished = True
+                click.secho(
+                    f"Committed rotation for {handle} (old password archived). Vault Health: {score}/100.",
+                    fg="green",
+                )
+                break
+            elif action in ("a", "abort", "cancel"):
+                broker.abort_rotation(handle, reason="assisted_cli_aborted")
+                finished = True
+                click.secho(f"Aborted rotation for {handle}; previous password preserved.", fg="yellow")
+                break
+            else:
+                click.echo("Choose n, o, u, r, d, or a.")
+    finally:
+        clipboard.close()
+        if staged and not finished:
+            try:
+                broker.abort_rotation(handle, reason="assisted_cli_interrupted")
+            except Exception:
+                pass
         enc_vault.lock()
 
 
@@ -861,6 +1028,12 @@ def plan_cmd(
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
 @click.option("--base-url", default="http://127.0.0.1:11434/v1", help="Base URL for local OpenAI provider.")
 @click.option("--headless/--headed", default=True, show_default=True)
+@click.option(
+    "--browser-channel",
+    type=click.Choice(["chromium", "chrome", "msedge"]),
+    default=None,
+    help="Playwright browser channel (defaults to bundled Chromium or VAULT_SENTINEL_BROWSER_CHANNEL).",
+)
 @click.option("--dry-run", is_flag=True)
 @click.option("--no-verify-relogin", is_flag=True)
 @click.option("--verify-hibp", is_flag=True, help="Check generated candidates against HIBP k-anonymity.")
@@ -880,6 +1053,7 @@ def auto_rotate(
     model: Optional[str],
     base_url: str,
     headless: bool,
+    browser_channel: Optional[str],
     dry_run: bool,
     no_verify_relogin: bool,
     verify_hibp: bool,
@@ -898,6 +1072,7 @@ def auto_rotate(
             llm_factory,
             headless=headless,
             hitl_handler=_terminal_hitl_handler,
+            browser_channel=browser_channel,
         )
         policy = PasswordPolicy(length=length, include_symbols=not no_symbols)
 
@@ -1162,6 +1337,12 @@ def _resolve_mcp_passphrase(
 @click.option("--alerts-dir", default=None, help="Optional directory of exported .eml / .mbox alerts.")
 @click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup by default in vault_scan.")
 @click.option("--headless/--headed", default=False, show_default=True, help="Run Playwright headed (recommended for 2FA/CAPTCHA) or headless.")
+@click.option(
+    "--browser-channel",
+    type=click.Choice(["chromium", "chrome", "msedge"]),
+    default=None,
+    help="Playwright browser channel (defaults to bundled Chromium or VAULT_SENTINEL_BROWSER_CHANNEL).",
+)
 @_handle_cli_errors
 def mcp_cmd(
     vault: str,
@@ -1171,6 +1352,7 @@ def mcp_cmd(
     alerts_dir: Optional[str],
     no_hibp: bool,
     headless: bool,
+    browser_channel: Optional[str],
 ) -> None:
     """Run the zero-knowledge MCP stdio server for Antigravity (agy) and MCP clients."""
     passphrase = _resolve_mcp_passphrase(passphrase_env, passphrase_file)
@@ -1181,6 +1363,7 @@ def mcp_cmd(
     server = VaultSentinelMCPServer(
         broker,
         headless=headless,
+        browser_channel=browser_channel,
         default_hibp_enabled=not no_hibp,
         alerts_dir=alerts_dir,
     )
@@ -1196,6 +1379,12 @@ def mcp_cmd(
 @click.option("--passphrase-env", default="VAULT_SENTINEL_PASSPHRASE", show_default=True)
 @click.option("--passphrase-file", default=None, help="Use a chmod-600 passphrase file instead of env.")
 @click.option("--headed/--headless", default=True, show_default=True)
+@click.option(
+    "--browser-channel",
+    type=click.Choice(["chromium", "chrome", "msedge"]),
+    default=None,
+    help="Optional Playwright browser channel (e.g., chrome or msedge).",
+)
 @click.option("--no-hibp", is_flag=True)
 @click.option("--alerts-dir", default=None)
 def mcp_config_cmd(
@@ -1204,6 +1393,7 @@ def mcp_config_cmd(
     passphrase_env: str,
     passphrase_file: Optional[str],
     headed: bool,
+    browser_channel: Optional[str],
     no_hibp: bool,
     alerts_dir: Optional[str],
 ) -> None:
@@ -1214,6 +1404,7 @@ def mcp_config_cmd(
         passphrase_env=passphrase_env,
         passphrase_file=passphrase_file,
         headed=headed,
+        browser_channel=browser_channel,
         no_hibp=no_hibp,
         alerts_dir=alerts_dir,
     )

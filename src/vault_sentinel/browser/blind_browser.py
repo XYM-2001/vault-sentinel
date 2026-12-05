@@ -143,6 +143,7 @@ _INSPECT_JS = """
     type: (el.getAttribute('type') || '').toLowerCase(),
     text: clean(el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 80),
     href: el.tagName.toLowerCase() === 'a' ? (el.getAttribute('href') || '').slice(0, 120) : '',
+    disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
   }));
 
   const notices = Array.from(
@@ -167,7 +168,7 @@ _INSPECT_JS = """
 
   const captchaDetected = Boolean(
     document.querySelector(
-      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .g-recaptcha, .h-captcha, [data-captcha]'
+      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="turnstile" i], iframe[title*="recaptcha" i], iframe[title*="hcaptcha" i], iframe[title*="challenge" i], iframe[title*="cloudflare" i], .g-recaptcha, .h-captcha, .cf-turnstile, [data-captcha], [data-sitekey], input[name="cf-turnstile-response"], input[name="g-recaptcha-response"], input[name="h-captcha-response"]'
     )
   );
 
@@ -219,6 +220,20 @@ def _ensure_playwright_browsers_path() -> None:
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "/opt/ms-playwright"
 
 
+_ALLOWED_BROWSER_CHANNELS = {"chromium", "chrome", "msedge"}
+
+
+def normalize_browser_channel(channel: Optional[str]) -> Optional[str]:
+    raw = (channel if channel is not None else os.environ.get("VAULT_SENTINEL_BROWSER_CHANNEL", "")).strip().lower()
+    if not raw or raw == "chromium":
+        return None
+    if raw not in _ALLOWED_BROWSER_CHANNELS:
+        raise ValueError(
+            f"Unsupported browser_channel '{raw}'. Allowed values: {sorted(_ALLOWED_BROWSER_CHANNELS)}."
+        )
+    return raw
+
+
 class BlindBrowserSession:
     """Manages Playwright Chromium and executes secret fills strictly inside trusted Python."""
 
@@ -228,10 +243,12 @@ class BlindBrowserSession:
         *,
         headless: bool = True,
         hitl_handler: Optional[HitlHandler] = None,
+        browser_channel: Optional[str] = None,
     ) -> None:
         self.broker = broker
         self.headless = headless
         self.hitl_handler = hitl_handler
+        self.browser_channel = normalize_browser_channel(browser_channel)
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
@@ -240,7 +257,24 @@ class BlindBrowserSession:
     async def __aenter__(self) -> "BlindBrowserSession":
         _ensure_playwright_browsers_path()
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=self.headless)
+        if self.browser_channel is not None:
+            try:
+                self._browser = await self._playwright.chromium.launch(
+                    headless=self.headless,
+                    channel=self.browser_channel,
+                )
+            except Exception as exc:
+                self.broker.audit_log.log_event(
+                    "browser.channel_fallback",
+                    details={
+                        "requested_channel": self.browser_channel,
+                        "fallback": "chromium",
+                        "reason": type(exc).__name__,
+                    },
+                )
+                self._browser = await self._playwright.chromium.launch(headless=self.headless)
+        else:
+            self._browser = await self._playwright.chromium.launch(headless=self.headless)
         self._context = await self._browser.new_context()
         self._page = await self._context.new_page()
         return self
@@ -374,6 +408,7 @@ class BlindBrowserSession:
         pg = target_page or self.page
         self.broker.assert_url_allowed(handle, url)
         await pg.goto(url, wait_until="domcontentloaded", timeout=15000)
+        await pg.wait_for_timeout(300)
         # Re-verify post-redirect URL to defeat open-redirect phishing.
         self.broker.assert_url_allowed(handle, pg.url)
         self.broker.audit_log.log_event(
