@@ -2,97 +2,180 @@
 
 # Vault Sentinel
 
-**Zero-Knowledge AI Password Protection, Leak Detection & Automated Rotation Agent**
+**Zero-knowledge password leak detection & automated browser rotation — without ever letting an AI see your secrets.**
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![Zero-Knowledge Blind-LLM](https://img.shields.io/badge/Security-Blind--LLM%20Boundary-10b981?style=flat-square)](#system-architecture)
+[![Zero-Knowledge Blind-LLM](https://img.shields.io/badge/Security-Blind--LLM%20Boundary-10b981?style=flat-square)](#how-it-works)
 [![Argon2id + AES-256-GCM](https://img.shields.io/badge/Crypto-Argon2id%20%2B%20AES--256--GCM-0284c7?style=flat-square)](SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)](LICENSE)
 
-[Architecture](#system-architecture) •
-[Rotation Flow](#blind-rotation-flow) •
-[Features](#key-features) •
+[How It Works](#how-it-works) •
 [Quickstart](#quickstart) •
+[Chrome Sync](#syncing-with-chrome--google-password-manager) •
+[MCP Setup](#use-with-antigravity-or-gemini-cli-mcp) •
 [CLI Reference](#cli-reference) •
-[Security](SECURITY.md) •
-[System Design](docs/ARCHITECTURE.md)
+[Architecture](docs/ARCHITECTURE.md) •
+[Security](SECURITY.md)
 
 </div>
 
 ---
 
-**Vault Sentinel** detects compromised, reused, weak, and stale passwords and automates rotating them through real web forms—while enforcing a strict **Zero-Knowledge / Blind-LLM security boundary** so **no LLM, audit log, CLI listing, or web dashboard ever sees your plaintext passwords, usernames, OTP codes, or master passphrase**.
+**Vault Sentinel** finds breached, reused, weak, and stale passwords in your vault and rotates them automatically through real websites. Its **Zero-Knowledge / Blind-LLM** boundary ensures plaintext passwords stay encrypted on your machine while AI planners only ever see opaque handles and masked usernames.
 
 > [!IMPORTANT]
-> Plaintext credentials remain sealed inside an **Argon2id + AES-256-GCM** encrypted local vault and are injected directly into Playwright browser form inputs only after strict HTTPS and `allowed_domains` anti-phishing verification.
+> No AI model, audit log, CLI listing, or web dashboard ever sees your plaintext passwords, full usernames, 2FA codes, or master passphrase. Secrets are injected directly into Playwright form inputs only after verifying HTTPS and `allowed_domains` pinning.
 
 ---
 
-## System Architecture
+## How It Works
 
 ```mermaid
-flowchart TB
-    subgraph SURFACES["Control Surfaces (Blind Metadata Only)"]
-        CLI["Click CLI"]
-        DASH["Local Dashboard (127.0.0.1 · Strict CSP)"]
-        DAEMON["SentinelDaemon (Background Monitor)"]
-    end
+flowchart LR
+    A["1. Import Vault"] --> B["2. Scan for Leaks"]
+    B --> C["3. Rotate Blindly"]
+    C --> D["4. Sync Back"]
 
-    subgraph UNTRUSTED["Untrusted Reasoning Zone (Zero Secrets)"]
-        MCP_HOST["Antigravity (agy) / MCP Host (Zero API Key)"]
-        GEMINI["Gemini Interactions API (store=False)"]
-        LOCAL_LLM["Local OpenAI API (Ollama / LM Studio)"]
-        RULES["Deterministic Rule Planner (Offline)"]
-    end
-
-    FW["RedactionFirewall + BlindCredentialView (Opaque Handles Only)"]
-
-    subgraph TRUSTED["Trusted Local Vault & Broker Zone"]
-        BROKER["SecretBroker (Domain Pinning + Two-Phase Rotation)"]
-        MCP["VaultSentinelMCPServer (Stdio JSON-RPC 2.0)"]
-        AGENT["BlindRotationAgent (Tool Loop + Clean Relogin Check)"]
-        BROWSER["BlindBrowserSession (Playwright Direct fill())"]
-        VAULT["LocalEncryptedVault (Argon2id + AES-256-GCM 0o600)"]
-        ADAPTERS["KeePassXC / Bitwarden Adapters & CSV Import/Export"]
-        DETECTORS["Detectors: HIBP k-Anonymity · Blind HMAC Hygiene · Email Alerts"]
-        AUDIT["TamperEvidentAuditLog (SHA-256 Hash Chain)"]
-    end
-
-    SITE["Target Websites (HTTPS Pinned Domains)"]
-
-    CLI --> BROKER
-    DASH --> BROKER
-    DAEMON --> DETECTORS
-
-    MCP <-->|"Scrubbed Stdio JSON-RPC 2.0"| FW
-    AGENT <-->|"Scrubbed DOM & Tool Calls"| FW
-    FW <-->|"Opaque cred_... Handles"| MCP_HOST
-    FW <-->|"Opaque cred_... Handles"| GEMINI
-    FW <-->|"Opaque cred_... Handles"| LOCAL_LLM
-    FW <-->|"Opaque cred_... Handles"| RULES
-
-    BROKER --> FW
-    FW --> DASH
-    FW --> AUDIT
-
-    MCP --> BROKER
-    MCP --> BROWSER
-    AGENT --> BROKER
-    AGENT --> BROWSER
-    BROKER -->|"Plaintext After Host Pin Check"| BROWSER
-    BROWSER <-->|"Direct Form Fill"| SITE
-
-    BROKER --> VAULT
-    BROKER --> ADAPTERS
-    DETECTORS --> VAULT
-
-    style UNTRUSTED fill:#2b1d1d,stroke:#ef4444,color:#f8fafc
-    style FW fill:#2b2416,stroke:#f59e0b,color:#f8fafc
-    style TRUSTED fill:#132620,stroke:#10b981,color:#f8fafc
-    style SURFACES fill:#162230,stroke:#38bdf8,color:#f8fafc
+    style A fill:#162230,stroke:#38bdf8,color:#f8fafc
+    style B fill:#2b2416,stroke:#f59e0b,color:#f8fafc
+    style C fill:#132620,stroke:#10b981,color:#f8fafc
+    style D fill:#162230,stroke:#38bdf8,color:#f8fafc
 ```
 
-For the full system design—including the two-phase state machine, leak-detection pipeline, vault envelope specification, and module map—see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+1. **Import Vault** — Import a Chrome, Google Password Manager, Bitwarden, or Firefox CSV (with optional secure shredding) into a local `Argon2id` + `AES-256-GCM` vault, or connect KeePassXC / Bitwarden directly.
+2. **Scan for Leaks** — Check passwords against Have I Been Pwned (5-character SHA-1 prefix k-anonymity), detect cross-site reuse via keyed `HMAC-SHA-256`, audit length/entropy/age, and parse local `.eml` / `.mbox` breach alerts.
+3. **Rotate Blindly** — "Rotating" replaces a risky password with a fresh, randomly generated 24+ character password through the website's real change-password form. Vault Sentinel pauses for you on 2FA/CAPTCHA and tests logging in with the new password in a clean browser session before saving.
+4. **Sync Back** — Export only your newly rotated passwords in Chrome CSV format (`0o600`), import them into Google Password Manager, and auto-shred the temporary file—or let Bitwarden / KeePassXC adapters update automatically.
+
+For component diagrams, state machines, and trust boundaries, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+---
+
+## Key Capabilities
+
+| Area | What You Get |
+| --- | --- |
+| **Zero-Knowledge AI & MCP** | `RedactionFirewall` strips raw, URL, Base64, HTML, and JSON secret variants before any data leaves local memory. Built-in stdio MCP server (`vault-sentinel mcp`) lets **Antigravity (`agy`)** or **Gemini CLI** drive triage and rotation with zero API key. |
+| **Smart Browser Rotation** | Handles 1-step & 2-step logins, adaptive password-policy regeneration, cookie/modal dismissal, W3C `/.well-known/change-password` discovery, pinned same-origin iframes, and human-in-the-loop (HITL) 2FA/CAPTCHA pauses. |
+| **Multi-Source Leak Detection** | Combines **HIBP k-anonymity** (`Add-Padding: true`), **Blind Hygiene Audit** (HMAC reuse, entropy, patterns, age), and local **Breach Alert Email Parsing** (`.eml` / `.mbox` / read-only IMAP) into a `0–100` Vault Health Score. |
+| **Lockout-Safe Vault Storage** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `os.fsync()` + `os.replace()`. Two-phase `pending_password` staging verifies re-login before archiving the old password. |
+| **Chrome, Bitwarden & KeePassXC Sync** | Imports multi-manager CSVs with deduplication and `--shred-source`. Exports rotated entries via `export-csv --wait-and-shred`, or updates **Bitwarden** and **KeePassXC** vaults directly. |
+| **Local-Only Dashboard & Audit Trail** | Loopback-only (`127.0.0.1`) FastAPI UI with strict CSP, `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, live HITL prompts, and a tamper-evident `SHA-256` hash-chained `audit.jsonl`. |
+
+---
+
+## Quickstart
+
+### 1. Install
+
+```bash
+python -m venv .venv
+
+# macOS / Linux:
+source .venv/bin/activate
+# Windows PowerShell:
+# .venv\Scripts\Activate.ps1
+
+pip install -e ".[dev]"
+python -m playwright install chromium
+
+# Optional: enable direct Gemini Interactions API planner
+pip install -e ".[gemini]"
+```
+
+### 2. Initialize & Import
+
+```bash
+vault-sentinel init
+vault-sentinel import-csv ~/Downloads/passwords.csv --shred-source
+vault-sentinel status
+```
+
+> [!TIP]
+> By default, Vault Sentinel stores your encrypted vault at `~/.vault-sentinel/default.vault` and audit log at `~/.vault-sentinel/audit.jsonl`. Override defaults anytime with `--vault` / `--audit-log` or set `VAULT_SENTINEL_VAULT`, `VAULT_SENTINEL_AUDIT_LOG`, and `VAULT_SENTINEL_PASSPHRASE`.
+
+### 3. Scan & Triage
+
+```bash
+# Run HIBP k-anonymity + blind hygiene audit (+ optional local .eml/.mbox folder)
+vault-sentinel scan --alerts-dir ~/alerts-eml/
+
+# View a risk-ranked remediation plan (opaque handles only)
+vault-sentinel plan --min-severity medium
+```
+
+### 4. Rotate At-Risk Passwords
+
+```bash
+# Rotate a single credential handle
+vault-sentinel rotate cred_0123456789ab
+
+# Autonomously rotate all high/critical credentials (hybrid fast-path + LLM escalation)
+vault-sentinel auto-rotate --min-severity high --provider hybrid --verify-hibp
+```
+
+<details>
+<summary><strong>Using Gemini API or Local Ollama / LM Studio</strong></summary>
+
+```bash
+# Gemini Interactions API (gemini-4-hydrogen, store=False, stateless thought continuity)
+export GEMINI_API_KEY="your-key"
+vault-sentinel rotate cred_0123456789ab --provider gemini
+
+# 100% offline local LLM via Ollama / LM Studio / vLLM
+vault-sentinel rotate cred_0123456789ab --provider local --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
+```
+
+</details>
+
+### 5. Launch the Local Dashboard or Background Daemon
+
+```bash
+# Serves exclusively on http://127.0.0.1:8765/
+vault-sentinel dashboard --port 8765 --provider hybrid --open
+
+# Periodic background monitoring & audit-chain verification
+vault-sentinel daemon --interval 3600
+vault-sentinel verify-audit
+```
+
+---
+
+## Syncing with Chrome / Google Password Manager
+
+Google Password Manager does not offer a public API for external tools to push password updates. Vault Sentinel bridges this safely with a **rotated-only CSV export** and automatic shredding:
+
+```bash
+vault-sentinel export-csv ~/Downloads/chrome-sync.csv --wait-and-shred
+```
+
+1. **Export safely** — Writes only newly rotated passwords (with `0o600` permissions) and immediately locks and zeroes the vault key in memory.
+2. **Import into Chrome** — Open `chrome://password-manager/settings` (or `https://passwords.google.com/options`) → **Import passwords** → select `chrome-sync.csv`.
+3. **Auto-shred** — Press **Enter** (or **Ctrl+C**) in your terminal and Vault Sentinel overwrites the temporary CSV with random bytes + zeros, `fsync`s, and deletes it.
+
+You can also filter exports with `--since 2026-12-05`, target specific entries with `--handle <handle>`, export everything with `--all`, or wipe any leftover CSV manually with `vault-sentinel shred <path>`.
+
+> [!TIP]
+> Prefer fully automatic sync with no CSV step? Use the built-in **Bitwarden** or **KeePassXC** vault adapters instead.
+
+---
+
+## Use with Antigravity or Gemini CLI (MCP)
+
+Connect Vault Sentinel as a local stdio MCP server so **Antigravity (`agy`)**, **Gemini CLI**, or any MCP host acts as the planner using your existing sign-in—with **no `GEMINI_API_KEY` required** and zero plaintext leakage:
+
+```bash
+# Print ready-to-paste MCP client JSON (uses --headed by default for 2FA/CAPTCHA)
+vault-sentinel mcp-config
+
+# Or reference a chmod-600 passphrase file instead of an environment variable:
+vault-sentinel mcp-config --passphrase-file ~/.vault-sentinel/passphrase.txt
+```
+
+Paste the printed `mcpServers` block into your MCP client config and prompt in plain English:
+> *"Scan my vault, show my Vault Health Score and top at-risk accounts, and rotate the highest-risk credential."*
+
+When a site requires 2FA/MFA or a CAPTCHA, the browser pauses so you can complete verification directly in the open Chromium window—never paste OTP codes into chat.
 
 ---
 
@@ -100,11 +183,11 @@ For the full system design—including the two-phase state machine, leak-detecti
 
 ```mermaid
 sequenceDiagram
-    participant Agent as BlindRotationAgent
-    participant Broker as SecretBroker + Vault
-    participant LLM as LLMProvider (Untrusted)
-    participant Browser as BlindBrowserSession
-    participant Site as Target Website
+    participant Agent as "BlindRotationAgent"
+    participant Broker as "SecretBroker + Vault"
+    participant LLM as "AI Planner (Blind)"
+    participant Browser as "BlindBrowserSession"
+    participant Site as "Target Website"
 
     Agent->>Broker: Stage 24-char CSPRNG pending_password
     Agent->>Browser: Navigate & inspect visible DOM (never reads .value)
@@ -119,158 +202,58 @@ sequenceDiagram
 
 ---
 
-## Key Features
-
-| Area | Capabilities |
-| --- | --- |
-| **Blind-LLM Security Boundary** | Reasoning agents receive only opaque handles (`cred_...`), masked usernames (`a***@example.com`), pinned domains, and scrubbed DOM metadata. `RedactionFirewall` strips raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped secret variants before any data leaves the trusted zone. |
-| **Zero-Knowledge MCP Server (`agy` Ready)** | Built-in zero-dependency stdio MCP server (`vault-sentinel mcp`) lets **Antigravity (`agy`)**, **Gemini CLI**, or any MCP host drive blind scanning, risk triage, and interactive browser password rotation using your existing host sign-in—**no separate `GEMINI_API_KEY` required** and zero plaintext secrets exposed. |
-| **Adaptive Blind Browser Agent** | Supports 1-step & 2-step logins, **adaptive password policy negotiation** (`regenerate_candidate` when a site enforces max length or symbol restrictions), cookie/modal overlay dismissal, W3C `/.well-known/change-password` discovery, and **pinned same-origin iframe** inspection & direct `fill()`. |
-| **Autonomous Batch Remediation** | `RemediationOrchestrator` performs blind risk triage (`critical` -> `low`), executes prioritized multi-credential `auto-rotate` campaigns, automatically re-audits cross-site password reuse after rotations, and tracks Vault Health Score deltas. |
-| **Encrypted Local Vault & Adapters** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `fsync` + `os.replace`, `RLock` thread safety, nested `batch_write()`, master passphrase `rekey`, and pluggable **KeePassXC** / **Bitwarden** CLI adapters. |
-| **Multi-Manager CSV Import & Chrome Export** | Imports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports (via CLI or in-memory via dashboard) with deduplication, URL normalization, and `--shred-source`. Exports newly rotated passwords (or `--all` / `--handle` / `--since`) back to Google Password Manager's exact CSV format via trusted local CLI (`0o600` atomic write, `--wait-and-shred`, and `vault-sentinel shred`). |
-| **Multi-Source Leak Detection** | **HIBP k-Anonymity** (5-char SHA-1 prefix only, `Add-Padding: true`, retries, concurrent unique-prefix prefetch), **Blind Hygiene Audit** (keyed HMAC-SHA-256 reuse, entropy, predictable patterns, age), and **Google Alert / Breach Email Parser** (`.eml`/`.mbox`/IMAP with local PII stripping). |
-| **Anti-Phishing & Two-Phase Rotation** | Enforces HTTPS and exact/subdomain pinning on `allowed_domains` across redirects, child iframes, and post-MFA transitions; verifies re-login in a clean browser context before committing; archives prior/abandoned passwords to prevent lockouts. |
-| **Human-in-the-Loop (HITL)** | Automatically pauses on MFA/2FA/OTP or CAPTCHA gates and surfaces prompts in the CLI, live dashboard, or headed MCP browser window—never attempts to bypass security controls. |
-| **Pluggable & Hybrid LLM Planners** | **Hybrid Planner** (`HybridLLMProvider` combining deterministic fast-path with automatic LLM escalation & loop breaking), **Gemini Interactions API** (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature continuity), **Local OpenAI-compatible** (Ollama / LM Studio / vLLM), and **Deterministic Rule Planner** (100% offline). |
-| **Hardened Local Dashboard** | Loopback-only (`127.0.0.1` / `localhost`) FastAPI console with strict `Content-Security-Policy` (`script-src 'self'`), cross-site `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, Vault Health Score ring, Autonomous Remediation Plan modal, write-only CRUD/import modals, and tamper-evident audit timeline. |
-
----
-
-## Installation
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-python3 -m playwright install chromium
-
-# Optional: enable Gemini Interactions API provider
-pip install -e ".[gemini]"
-```
-
----
-
-## Quickstart
-
-### 1. Initialize Vault, Import Credentials, & Inspect Status
-
-```bash
-vault-sentinel init --vault ~/.vault-sentinel/default.vault
-vault-sentinel import-csv ~/Downloads/passwords.csv --vault ~/.vault-sentinel/default.vault --shred-source
-vault-sentinel list --vault ~/.vault-sentinel/default.vault --filter compromised
-vault-sentinel edit cred_0123456789ab --site "Example Portal" --vault ~/.vault-sentinel/default.vault
-vault-sentinel rekey --vault ~/.vault-sentinel/default.vault
-vault-sentinel status --vault ~/.vault-sentinel/default.vault
-```
-
-### 2. Scan for Breaches, Reuse, Hygiene Issues, & Email Alerts
-
-```bash
-# Run HIBP k-anonymity + blind hygiene audit (+ optional local .eml/.mbox folder)
-vault-sentinel scan --vault ~/.vault-sentinel/default.vault --alerts-dir ~/alerts-eml/
-
-# Parse a single exported Google Security / Password Checkup .eml file
-vault-sentinel parse-alert ~/alerts-eml/alert.eml --vault ~/.vault-sentinel/default.vault
-```
-
-### 3. Triage & Autonomously Rotate Compromised Credentials
-
-```bash
-# Inspect risk-ranked zero-knowledge remediation plan
-vault-sentinel plan --vault ~/.vault-sentinel/default.vault --min-severity medium
-
-# Autonomously rotate all high/critical credentials (hybrid fast-path + LLM escalation)
-vault-sentinel auto-rotate --vault ~/.vault-sentinel/default.vault --min-severity high --provider hybrid --verify-hibp
-
-# Rotate a single credential with Gemini Interactions API (store=False, stateless thought continuity)
-export GEMINI_API_KEY="your-key"
-vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider gemini
-
-# 100% local LLM via Ollama / LM Studio
-vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider local --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
-
-# Sync newly rotated passwords back to Chrome / Google Password Manager (0o600 + auto-shred on Enter/Ctrl+C)
-vault-sentinel export-csv ~/Downloads/chrome-sync.csv --vault ~/.vault-sentinel/default.vault --wait-and-shred
-
-# Or export specific handles / since a date and shred manually afterward:
-vault-sentinel export-csv ~/Downloads/chrome-sync.csv --vault ~/.vault-sentinel/default.vault --since 2026-12-05
-vault-sentinel shred ~/Downloads/chrome-sync.csv
-```
-
-### 4. Use with Antigravity (`agy`) or Gemini CLI (Zero API Key via MCP)
-
-Connect Vault Sentinel as a local zero-knowledge stdio MCP server so **Antigravity (`agy`)**, **Gemini CLI**, or any MCP host drives scanning, risk triage, and interactive password rotation using your existing host sign-in—**no `GEMINI_API_KEY` required** and zero plaintext secrets exposed:
-
-```bash
-# 1. Print ready-to-paste MCP client JSON configuration (uses --headed by default for 2FA/CAPTCHA)
-vault-sentinel mcp-config --vault ~/.vault-sentinel/default.vault
-
-# Or point to a chmod-600 passphrase file instead of an environment variable:
-vault-sentinel mcp-config --vault ~/.vault-sentinel/default.vault --passphrase-file ~/.vault-sentinel/passphrase.txt
-```
-
-Paste the printed `mcpServers` block into your Antigravity (`agy`) or Gemini CLI MCP config, then ask your agent directly:
-> *"Scan my vault, show me the highest-risk passwords, and rotate the top compromised credential."*
-
-When a site prompts for 2FA/MFA or CAPTCHA, the agent pauses and asks you to complete verification directly in the open Chromium window—you never paste OTP codes into chat.
-
-### 5. Launch the Local-Only Dashboard & Monitoring Daemon
-
-```bash
-vault-sentinel dashboard --vault ~/.vault-sentinel/default.vault --port 8765 --provider hybrid
-# Serves exclusively on http://127.0.0.1:8765/ (session token embedded via meta tag)
-
-# Background leak monitoring & systemd --user unit generation
-vault-sentinel daemon --vault ~/.vault-sentinel/default.vault --interval 3600
-vault-sentinel systemd-unit --interval 3600
-```
-
-### 6. Verify Audit Log Integrity
-
-```bash
-vault-sentinel verify-audit --audit-log ~/.vault-sentinel/audit.jsonl
-```
-
----
-
 ## CLI Reference
 
+### Vault Management
 | Command | Description |
 | --- | --- |
-| `vault-sentinel init` | Create a new Argon2id + AES-256-GCM encrypted vault (`0o600`). |
+| `vault-sentinel init` | Create a new `Argon2id` + `AES-256-GCM` encrypted vault (`0o600`). |
 | `vault-sentinel add` | Add a credential interactively or via `--password-env` (never echoes secrets). |
 | `vault-sentinel edit <handle>` | Update site name, login/change URLs, pinned domains, or non-secret notes. |
 | `vault-sentinel remove <handle>` | Delete an entry and reconcile unused secrets out of `RedactionFirewall`. |
-| `vault-sentinel rekey` | Re-encrypt the vault with a new master passphrase and fresh Argon2id salt. |
+| `vault-sentinel rekey` | Re-encrypt the vault with a new master passphrase and fresh `Argon2id` salt. |
 | `vault-sentinel list` | Display risk-sorted blind credential views (`--filter`, `--json-out`). |
-| `vault-sentinel import-csv <path>` | Import Chrome/Google/Bitwarden/Firefox CSV with optional `--shred-source`. |
-| `vault-sentinel export-csv <path>` | Export rotated (or `--all` / `--handle` / `--since`) credentials to Chrome/Google Password Manager CSV (`0o600`) with optional `--wait-and-shred`. |
-| `vault-sentinel shred <path>` | Securely overwrite with random bytes & zeros, fsync, and delete a sensitive file (e.g., temporary CSV export). |
-| `vault-sentinel scan` | Run HIBP k-anonymity, blind hygiene audit, and local alert directory scan. |
+| `vault-sentinel status` | Inspect Vault Health Score, audit chain integrity, Playwright, and LLM readiness. |
+
+### Import, Export & Shredding
+| Command | Description |
+| --- | --- |
+| `vault-sentinel import-csv <path>` | Import Chrome, Google Password Manager, Bitwarden, or Firefox CSV (`--shred-source`). |
+| `vault-sentinel export-csv <path>` | Export rotated (or `--all` / `--handle` / `--since`) entries to Chrome CSV (`0o600`, `--wait-and-shred`). |
+| `vault-sentinel shred <path>` | Securely overwrite with random bytes & zeros, `fsync`, and delete a sensitive file. |
+
+### Leak Detection & Triage
+| Command | Description |
+| --- | --- |
+| `vault-sentinel scan` | Run HIBP k-anonymity, blind hygiene audit, and local `.eml`/`.mbox` alert scan. |
 | `vault-sentinel parse-alert <eml>` | Strip PII from an `.eml` breach alert and flag matching vault handles. |
 | `vault-sentinel plan` | Generate a blind risk-ranked remediation plan (`--min-severity`, `--json-out`). |
+
+### Password Rotation
+| Command | Description |
+| --- | --- |
+| `vault-sentinel rotate <handle>` | Run blind Playwright rotation (`--provider`, `--dry-run`, `--verify-hibp`, `--length`). |
 | `vault-sentinel auto-rotate` | Autonomously triage and batch-rotate at-risk credentials (`--min-severity`, `--limit`, `--provider`). |
-| `vault-sentinel rotate <handle>` | Run blind Playwright password rotation (`--provider`, `--dry-run`, `--verify-hibp`, `--length`). |
-| `vault-sentinel mcp` | Run the zero-knowledge stdio MCP server for Antigravity (`agy`), Gemini CLI, & MCP hosts. |
+
+### MCP, Dashboard, Daemon & Audit
+| Command | Description |
+| --- | --- |
+| `vault-sentinel mcp` | Run the zero-knowledge stdio MCP server for Antigravity (`agy`) and Gemini CLI. |
 | `vault-sentinel mcp-config` | Print ready-to-paste `mcpServers` JSON configuration for your MCP client. |
 | `vault-sentinel dashboard` | Launch loopback-only FastAPI dashboard (`--provider`, `--no-hibp`, `--open`). |
 | `vault-sentinel daemon` | Run periodic background scanning (`--interval`, `--once`, `--alerts-dir`). |
-| `vault-sentinel status` | Inspect vault posture score, audit chain integrity, Playwright, and LLM readiness. |
-| `vault-sentinel systemd-unit` | Print a ready-to-use `systemd --user` service unit for `daemon`. |
-| `vault-sentinel verify-audit` | Recompute and verify the SHA-256 hash chain of `audit.jsonl`. |
-
-> [!TIP]
-> Set `VAULT_SENTINEL_VAULT`, `VAULT_SENTINEL_AUDIT_LOG`, or `VAULT_SENTINEL_PASSPHRASE` in your environment to avoid repeating path flags across commands.
+| `vault-sentinel systemd-unit` | Print a `systemd --user` service unit template for `daemon`. |
+| `vault-sentinel verify-audit` | Recompute and verify the `SHA-256` hash chain of `audit.jsonl`. |
 
 ---
 
-## Repository Structure
+<details>
+<summary><strong>Repository Structure</strong></summary>
 
 ```text
 vault-sentinel/
 ├── docs/
-│   └── ARCHITECTURE.md          # Full system design, state machines & data flow graphs
+│   └── ARCHITECTURE.md          # System design, state machines & data-flow graphs
 ├── scripts/
 │   └── check_no_pii.py          # Repository privacy & secret scanner
 ├── src/vault_sentinel/
@@ -292,24 +275,37 @@ vault-sentinel/
 │   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer/exporter
 ├── tests/                       # Unit, adversarial zero-knowledge, MCP, & Playwright E2E suite
 ├── README.md
-└── SECURITY.md                  # Threat model, cryptographic spec, & anti-exfiltration controls
+└── SECURITY.md                  # Trust model, cryptographic spec & anti-exfiltration controls
 ```
 
----
+</details>
 
-## Verification & Privacy Guard
-
-Run the repository PII/secret guard and full test suite (including headless Playwright Chromium rotation, hostile echo-page redaction, open-redirect blocking, MFA HITL pause/resume, and live dashboard UI E2E tests):
+<details>
+<summary><strong>Running Tests & Privacy Guard</strong></summary>
 
 ```bash
-python3 scripts/check_no_pii.py
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+# macOS / Linux
+python scripts/check_no_pii.py
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```
+
+```powershell
+# Windows PowerShell
+$env:PYTHONPATH="src"
+python scripts/check_no_pii.py
+python -m unittest discover -s tests -v
+```
+
+</details>
 
 ---
 
-## Documentation & License
+## Learn More & License
 
-- **System Design & Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Security Architecture & Threat Model**: [SECURITY.md](SECURITY.md)
-- **License**: [MIT](LICENSE)
+| Document | Focus |
+| --- | --- |
+| **[README.md](README.md)** | Quickstart, Chrome sync workflow, MCP setup, and CLI reference |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Component diagrams, rotation state machine, leak pipeline, and module map |
+| **[SECURITY.md](SECURITY.md)** | Data-visibility matrix, cryptographic spec, and threat-to-mitigation controls |
+
+Released under the **[MIT License](LICENSE)**.

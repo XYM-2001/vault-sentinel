@@ -1,9 +1,11 @@
 # Vault Sentinel — System Design & Architecture
 
+**[Back to README](../README.md)** • **[Security & Threat Model](../SECURITY.md)**
+
 > [!IMPORTANT]
 > **Core Security Invariant:** Neither cloud LLMs, local LLMs, audit logs, CLI list views, nor the local web dashboard ever receive plaintext passwords, unmasked usernames, one-time MFA codes, or the master passphrase.
 
-This document details the system design, trust boundaries, data flows, state machines, and module architecture of **Vault Sentinel**. For the formal threat model and cryptographic specification, see [SECURITY.md](../SECURITY.md).
+This document covers Vault Sentinel's trust boundaries, rotation sequence, state machine, leak-detection pipeline, storage format, local dashboard security, and module map. For the formal threat model and cryptographic parameters, see **[SECURITY.md](../SECURITY.md)**.
 
 ---
 
@@ -21,7 +23,7 @@ This document details the system design, trust boundaries, data flows, state mac
 
 ## 1. System Architecture & Trust Boundaries
 
-Vault Sentinel splits execution into a **Trusted Local Vault & Broker Zone** (in-process Python boundary holding decrypted secrets in memory) and an **Untrusted Reasoning & Presentation Zone** (LLM planners, browser UI, and audit logs that only ever observe opaque handles and scrubbed metadata).
+Vault Sentinel separates execution into a **Trusted Local Vault & Broker Zone** (in-process Python holding decrypted secrets in memory) and an **Untrusted Reasoning & Presentation Zone** (AI planners, dashboard UI, CLI views, and audit logs that only ever observe opaque handles and scrubbed metadata).
 
 ```mermaid
 flowchart TB
@@ -52,7 +54,7 @@ flowchart TB
         subgraph STORAGE["Encrypted Storage & Audit"]
             VAULT["LocalEncryptedVault — Argon2id + AES-256-GCM 0o600"]
             ADAPTERS["External Adapters — KeePassXC & Bitwarden CLI"]
-            IMPORTER["ChromeCSVImporter & ChromeCSVExporter — CSV Sync + Shred"]
+            CSV_SYNC["ChromeCSVImporter & ChromeCSVExporter — CSV Sync + Shred"]
             AUDIT["TamperEvidentAuditLog — SHA-256 Hash Chain"]
         end
 
@@ -79,8 +81,7 @@ flowchart TB
     REDACT <-->|"Opaque Handles Only"| LOCAL_LLM
     REDACT <-->|"Opaque Handles Only"| RULES
 
-    BROKER --> BLIND_VIEW
-    BLIND_VIEW --> REDACT
+    BROKER --> BLIND_VIEW --> REDACT
     REDACT --> UI
     REDACT --> CLI
     REDACT --> AUDIT
@@ -94,7 +95,7 @@ flowchart TB
 
     BROKER --> VAULT
     BROKER --> ADAPTERS
-    IMPORTER --> VAULT
+    CSV_SYNC --> VAULT
     DAEMON --> HIBP
     DAEMON --> HYGIENE
     DAEMON --> ALERTS
@@ -114,29 +115,29 @@ flowchart TB
 
 | Crossing | Permitted Data | Strictly Blocked |
 | --- | --- | --- |
-| **Trusted -> LLM Providers** | Opaque handle (`cred_...`), masked user (`a***@example.com`), pinned domains, visible DOM descriptors (`has_value: bool`), `thought` signatures | Plaintext passwords, usernames, OTP codes, `.value` attributes, raw emails |
-| **Trusted -> Dashboard / CLI** | `BlindCredentialView`, `ScanReport`, health score, active rotation stage, scrubbed audit entries | Any registered secret or encoded variant (URL, Base64, HTML, JSON) |
-| **Trusted -> HIBP API** | 5-character uppercase SHA-1 prefix + `Add-Padding: true` header | Full SHA-1 hash, plaintext password, usernames, site URLs |
-| **Trusted -> Target Website** | Plaintext credential injected directly into Playwright `locator.fill()` only when scheme + host satisfy `allowed_domains` | Injection on non-HTTPS remote hosts or open-redirected domains |
-| **Trusted Local CLI -> Export CSV** | `vault-sentinel export-csv` writes rotated credentials atomically (`0o600`) straight to a local file, locks/zeroes keys before `--wait-and-shred`, and logs blind metadata only | Plaintext export over MCP, web dashboard HTTP APIs, CLI stdout, or `audit.jsonl` |
+| **Trusted → LLM Providers** | Opaque handle (`cred_...`), masked user (`a***@example.com`), pinned domains, visible DOM descriptors (`has_value: bool`), `thought` signatures | Plaintext passwords, usernames, OTP codes, `.value` attributes, raw emails |
+| **Trusted → Dashboard / CLI** | `BlindCredentialView`, `ScanReport`, health score, active rotation stage, scrubbed audit entries | Any registered secret or encoded variant (URL, Base64, HTML, JSON) |
+| **Trusted → HIBP API** | 5-character uppercase SHA-1 prefix + `Add-Padding: true` header | Full SHA-1 hash, plaintext password, usernames, site URLs |
+| **Trusted → Target Website** | Plaintext credential injected directly into Playwright `locator.fill()` only when scheme + host satisfy `allowed_domains` | Injection on non-HTTPS remote hosts or open-redirected domains |
+| **Trusted Local CLI → Export CSV** | `vault-sentinel export-csv` writes rotated credentials atomically (`0o600`) to a local file, zeroes keys before `--wait-and-shred`, and logs blind metadata only | Plaintext export over MCP, web dashboard HTTP APIs, CLI stdout, or `audit.jsonl` |
 
 ---
 
 ## 2. Blind Password Rotation Workflow
 
-When rotating a credential, the LLM acts strictly as a **blind UI navigator**. It decides *which* selector to interact with and *which slot* (`username`, `current_password`, `pending_password`) to inject, while `SecretBroker` and `BlindBrowserSession` resolve and fill the actual secret inside trusted memory.
+During rotation, the LLM acts strictly as a **blind UI navigator**: it chooses *which* selector to interact with and *which slot* (`username`, `current_password`, `pending_password`) to inject, while `SecretBroker` and `BlindBrowserSession` resolve and fill secrets inside trusted memory.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as User / Dashboard
-    participant Agent as BlindRotationAgent
-    participant Broker as SecretBroker
-    participant Vault as LocalEncryptedVault
-    participant Browser as BlindBrowserSession
-    participant FW as RedactionFirewall
-    participant LLM as LLMProvider (Untrusted)
-    participant Site as Target Website
+    actor User as "User / Dashboard"
+    participant Agent as "BlindRotationAgent"
+    participant Broker as "SecretBroker"
+    participant Vault as "LocalEncryptedVault"
+    participant Browser as "BlindBrowserSession"
+    participant FW as "RedactionFirewall"
+    participant LLM as "LLMProvider (Untrusted)"
+    participant Site as "Target Website"
 
     User->>Agent: rotate_credential(handle)
     Agent->>Broker: assert_url_allowed + prepare_rotation(handle)
@@ -166,7 +167,7 @@ sequenceDiagram
     LLM-->>Agent: complete_rotation(success=true)
 
     rect rgb(22, 42, 36)
-        Note over Agent,Site: Fresh-Context Re-Login Verification (Supports 1-Step and 2-Step Login)
+        Note over Agent,Site: Fresh-Context Re-Login Verification (1-Step and 2-Step Login)
         Agent->>Browser: new_clean_page() and login with username + pending_password
         Browser->>Site: POST login credentials
         Site-->>Browser: Authenticated session confirmed
@@ -183,11 +184,14 @@ sequenceDiagram
     end
 ```
 
+- **Adaptive Policy Negotiation**: If a site rejects the generated candidate (e.g., max length or disallowed symbols), `BlindRotationAgent` calls `regenerate_candidate` using `parse_site_password_policy()` without exposing any password text.
+- **Anti-Phishing Re-Checks**: Every navigation, click, child iframe fill, and post-MFA redirect re-validates HTTPS and `allowed_domains`.
+
 ---
 
 ## 3. Two-Phase Rotation State Machine
 
-To eliminate account lockouts caused by partial form submissions, network drops, or failed re-login checks, every rotation uses a **two-phase staging protocol** backed by atomic vault writes.
+To prevent account lockouts from partial submissions, network drops, or failed re-login checks, every rotation follows a **two-phase staging protocol** backed by atomic vault writes.
 
 ```mermaid
 stateDiagram-v2
@@ -213,11 +217,13 @@ stateDiagram-v2
     Aborted --> [*]: Pending candidate abandoned and current password preserved
 ```
 
+- **Safe Recovery**: Both `password_history` and `abandoned_candidates` stay encrypted inside the vault, so even an aborted mid-flight rotation never loses access to the working credential.
+
 ---
 
 ## 4. Multi-Source Leak Detection Pipeline
 
-`SentinelDaemon` runs three independent, privacy-preserving detectors and aggregates their outputs into a scrubbed `ScanReport` and a 0–100 **Vault Health Score**. Network errors in HIBP or IMAP degrade gracefully into sanitized `warnings` so local hygiene and `.eml` alert scanning always finish.
+`SentinelDaemon` runs three independent, privacy-preserving detectors and merges their findings into a scrubbed `ScanReport` and `0–100` **Vault Health Score**. Network errors in HIBP or IMAP degrade into sanitized `warnings` so local hygiene and `.eml` scans always complete.
 
 ```mermaid
 flowchart LR
@@ -274,8 +280,8 @@ flowchart LR
     FSYNC --> DISK["default.vault (0o600 Atomic)"]
 ```
 
-- **Thread Safety & Batching**: `LocalEncryptedVault` guards all mutations with a re-entrant `threading.RLock`. Multi-entry operations (CSV imports, HIBP scans, hygiene audits, alert matching) wrap updates inside `with vault.batch_write():` so the vault is encrypted and atomically flushed to disk once.
-- **Rekeying**: `change_master_passphrase()` derives a fresh key with a brand-new 16-byte random salt, writes atomically, zeroes the previous key buffer via `zero_bytearray()`, and reconciles secrets in `RedactionFirewall`.
+- **Thread Safety & Batching**: `LocalEncryptedVault` guards all mutations with a re-entrant `threading.RLock`. Multi-entry operations (CSV imports, HIBP scans, hygiene audits, alert matching) wrap updates in `with vault.batch_write():` so the vault is encrypted and flushed once.
+- **Rekeying**: `change_master_passphrase()` derives a fresh key with a new 16-byte random salt, writes atomically, zeroes the previous key buffer via `zero_bytearray()`, and reconciles secrets in `RedactionFirewall`.
 
 ### Tamper-Evident Audit Chain
 
@@ -286,13 +292,13 @@ flowchart LR
     E2 --> E3["Seq N · prev_hash=H(N-1) · entry_hash=HN"]
 ```
 
-Every audit record passes through `RedactionFirewall.scrub_obj()` *before* canonical JSON serialization, `SHA-256` hashing, and `0o600` append-only `os.fsync()` persistence. `vault-sentinel verify-audit` and the dashboard's `/api/audit` endpoint recompute the full chain to detect any deletion, reordering, or modification.
+Every audit record passes through `RedactionFirewall.scrub_obj()` *before* canonical JSON serialization, `SHA-256` hashing, and `0o600` append-only `os.fsync()` persistence. `vault-sentinel verify-audit` and `/api/audit` recompute the full chain to detect deletion, reordering, or tampering.
 
 ---
 
 ## 6. Hardened Local Dashboard & HITL Architecture
 
-The FastAPI dashboard (`src/vault_sentinel/dashboard/app.py`) serves static vanilla HTML/CSS/JS assets strictly on loopback (`127.0.0.1`, `localhost`, `::1`) with defense-in-depth middleware:
+The FastAPI dashboard ([`dashboard/app.py`](../src/vault_sentinel/dashboard/app.py)) serves static vanilla HTML/CSS/JS strictly on loopback (`127.0.0.1`, `localhost`, `::1`) with defense-in-depth middleware:
 
 ```mermaid
 flowchart LR
@@ -325,8 +331,8 @@ flowchart LR
     TOKEN --> AUDIT_API
 ```
 
-- **Zero Inline Scripts & Zero External Requests**: `index.html` embeds the ephemeral 32-byte token in a `<meta name="sentinel-token">` tag (never relying on persistent query strings) and loads only `/static/styles.css` and `/static/app.js`.
-- **Automatic HITL Surfacing**: While any rotation is active, `app.js` fast-polls `/api/hitl` and `/api/rotations/active` every `750ms` so MFA/CAPTCHA prompts appear immediately with a masked OTP input and Approve/Abort actions.
+- **Zero Inline Scripts & Zero External Requests**: `index.html` embeds the ephemeral 32-byte token in a `<meta name="sentinel-token">` tag (never relying on query strings) and loads only `/static/styles.css` and `/static/app.js`.
+- **Automatic HITL Surfacing**: While any rotation is active, `app.js` fast-polls `/api/hitl` and `/api/rotations/active` every `750ms` so MFA/CAPTCHA prompts appear immediately with a masked OTP input and Approve/Abort controls.
 
 ---
 
@@ -334,25 +340,25 @@ flowchart LR
 
 | Module | Trust Zone | Key Components & Responsibility |
 | --- | --- | --- |
-| [`models.py`](../src/vault_sentinel/models.py) | Boundary | Separates trusted `VaultEntry` from `BlindCredentialView`, `ScanReport`, `RotationProgressEvent`, and `compute_vault_health_score()`. |
-| [`crypto.py`](../src/vault_sentinel/crypto.py) | Trusted | `Argon2id`, `AES-256-GCM`, `zero_bytearray()`, CSPRNG password generator, `blind_hmac_fingerprint()`, and entropy estimator. |
-| [`redaction.py`](../src/vault_sentinel/redaction.py) | Boundary | `RedactionFirewall` scrubbing raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped variants with interception telemetry. |
-| [`audit.py`](../src/vault_sentinel/audit.py) | Boundary | `TamperEvidentAuditLog` with SHA-256 hash chaining, `0o600` fsync writes, and full-chain verification. |
-| [`vault/local.py`](../src/vault_sentinel/vault/local.py) | Trusted | `LocalEncryptedVault` with `RLock`, nested `batch_write()`, atomic save, metadata CRUD, two-phase rotation, and master passphrase `rekey`. |
-| [`vault/adapters.py`](../src/vault_sentinel/vault/adapters.py) | Trusted | `KeePassXCAdapter` and `BitwardenAdapter` passing secrets strictly via stdin/env (never CLI argv). |
-| [`vault/importers.py`](../src/vault_sentinel/vault/importers.py) | Trusted | `ChromeCSVImporter` supporting Chrome, Google Password Manager, Bitwarden, and Firefox CSVs plus `secure_shred_file()` overwrite-and-delete. |
-| [`vault/exporters.py`](../src/vault_sentinel/vault/exporters.py) | Trusted | `ChromeCSVExporter` exporting rotated (or filtered) entries in Chrome / Google Password Manager CSV format with atomic `0o600` writes and blind `ExportSummary` reporting. |
-| [`broker.py`](../src/vault_sentinel/broker.py) | Trusted | `SecretBroker` enforcing HTTPS & `allowed_domains` pinning (`is_url_allowed`), candidate generation, adaptive `regenerate_candidate()`, and controlled browser secret release. |
-| [`policy.py`](../src/vault_sentinel/policy.py) | Trusted | `parse_site_password_policy()` & `is_password_policy_rejection()` adapting candidate length and symbol pools to strict target-site validation rules. |
-| [`browser/blind_browser.py`](../src/vault_sentinel/browser/blind_browser.py) | Trusted | `BlindBrowserSession` using Playwright Chromium with visible-only unique CSS selectors, pinned child iframe inspection & direct `fill()`, overlay dismissal, W3C `/.well-known/change-password` probing, and HITL blocker detection. |
-| [`agent.py`](../src/vault_sentinel/agent.py) | Orchestrator | `BlindRotationAgent` running the sanitized 12-tool blind loop, `thought_steps` forwarding, loop warnings, progress callbacks, and 1-step/2-step re-login checks. |
-| [`orchestrator.py`](../src/vault_sentinel/orchestrator.py) | Orchestrator | `RemediationOrchestrator` performing blind risk scoring/triage (`RemediationPlan`), autonomous batch campaigns (`BatchRemediationReport`), and post-rotation reuse re-audits. |
-| [`llm/hybrid.py`](../src/vault_sentinel/llm/hybrid.py) | Untrusted | `HybridLLMProvider` combining deterministic fast-path with automatic LLM escalation and duplicate-action loop recovery. |
-| [`llm/gemini.py`](../src/vault_sentinel/llm/gemini.py) | Untrusted | `GeminiProvider` using `google-genai` Interactions API (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature replay, retries). |
-| [`llm/local_openai.py`](../src/vault_sentinel/llm/local_openai.py) | Untrusted | `OpenAICompatibleProvider` for 100% offline Ollama / LM Studio / vLLM inference with defensive tool argument parsing. |
-| [`llm/deterministic.py`](../src/vault_sentinel/llm/deterministic.py) | Untrusted | `DeterministicRuleProvider` zero-API-key rule planner supporting 1-step & 2-step logins, overlays, adaptive policy negotiation, well-known discovery, HITL, and fast error abort. |
-| [`detectors/`](../src/vault_sentinel/detectors/) | Trusted | `HIBPKAnonymityDetector`, `PasswordHygieneAuditor`, and `GoogleAlertEmailParser` / `LocalImapAlertSource`. |
-| [`daemon.py`](../src/vault_sentinel/daemon.py) | Trusted | `SentinelDaemon` periodic scanning with offline warning resilience and `generate_systemd_unit()`. |
-| [`mcp_server.py`](../src/vault_sentinel/mcp_server.py) | Boundary | Zero-dependency stdio JSON-RPC 2.0 MCP server (`VaultSentinelMCPServer`) exposing 17 blind triage & interactive browser rotation tools so Antigravity (`agy`) or Gemini CLI can act as the agentic brain with zero API key and zero plaintext leakage. |
-| [`dashboard/`](../src/vault_sentinel/dashboard/) | Presentation | Loopback-only FastAPI app + strict-CSP vanilla HTML/CSS/JS security console with Autonomous Remediation modal. |
-| [`cli.py`](../src/vault_sentinel/cli.py) | Presentation | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `export-csv`, `shred`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`). |
+| [`models.py`](../src/vault_sentinel/models.py) | `Boundary` | Separates trusted `VaultEntry` from `BlindCredentialView`, `ScanReport`, `RotationProgressEvent`, and `compute_vault_health_score()`. |
+| [`redaction.py`](../src/vault_sentinel/redaction.py) | `Boundary` | `RedactionFirewall` scrubbing raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped variants with interception telemetry. |
+| [`audit.py`](../src/vault_sentinel/audit.py) | `Boundary` | `TamperEvidentAuditLog` with `SHA-256` hash chaining, `0o600` `fsync` writes, and full-chain verification. |
+| [`mcp_server.py`](../src/vault_sentinel/mcp_server.py) | `Boundary` | Zero-dependency stdio JSON-RPC 2.0 MCP server (`VaultSentinelMCPServer`) exposing 17 blind triage & interactive browser rotation tools. |
+| [`crypto.py`](../src/vault_sentinel/crypto.py) | `Trusted` | `Argon2id`, `AES-256-GCM`, `zero_bytearray()`, CSPRNG password generator, `blind_hmac_fingerprint()`, and entropy estimator. |
+| [`vault/local.py`](../src/vault_sentinel/vault/local.py) | `Trusted` | `LocalEncryptedVault` with `RLock`, nested `batch_write()`, atomic save, metadata CRUD, two-phase rotation, and `rekey`. |
+| [`vault/adapters.py`](../src/vault_sentinel/vault/adapters.py) | `Trusted` | `KeePassXCAdapter` and `BitwardenAdapter` passing secrets strictly via stdin/env (never CLI argv). |
+| [`vault/importers.py`](../src/vault_sentinel/vault/importers.py) | `Trusted` | `ChromeCSVImporter` supporting Chrome, Google Password Manager, Bitwarden, and Firefox CSVs plus `secure_shred_file()`. |
+| [`vault/exporters.py`](../src/vault_sentinel/vault/exporters.py) | `Trusted` | `ChromeCSVExporter` exporting rotated (or filtered) entries to Chrome CSV with atomic `0o600` writes and blind `ExportSummary` reporting. |
+| [`broker.py`](../src/vault_sentinel/broker.py) | `Trusted` | `SecretBroker` enforcing HTTPS & `allowed_domains` pinning (`is_url_allowed`), candidate generation, adaptive `regenerate_candidate()`, and browser secret release. |
+| [`policy.py`](../src/vault_sentinel/policy.py) | `Trusted` | `parse_site_password_policy()` & `is_password_policy_rejection()` adapting candidate length and symbol pools to strict target-site rules. |
+| [`browser/blind_browser.py`](../src/vault_sentinel/browser/blind_browser.py) | `Trusted` | `BlindBrowserSession` using Playwright Chromium with visible-only selectors, pinned iframe inspection & `fill()`, overlay dismissal, W3C `/.well-known/change-password` probing, and HITL detection. |
+| [`detectors/`](../src/vault_sentinel/detectors/) | `Trusted` | `HIBPKAnonymityDetector`, `PasswordHygieneAuditor`, and `GoogleAlertEmailParser` / `LocalImapAlertSource`. |
+| [`daemon.py`](../src/vault_sentinel/daemon.py) | `Trusted` | `SentinelDaemon` periodic scanning with offline warning resilience and `generate_systemd_unit()`. |
+| [`agent.py`](../src/vault_sentinel/agent.py) | `Orchestrator` | `BlindRotationAgent` running the sanitized 12-tool blind loop, `thought_steps` forwarding, loop warnings, progress callbacks, and 1-step/2-step re-login checks. |
+| [`orchestrator.py`](../src/vault_sentinel/orchestrator.py) | `Orchestrator` | `RemediationOrchestrator` performing blind risk scoring/triage (`RemediationPlan`), autonomous batch campaigns (`BatchRemediationReport`), and post-rotation reuse re-audits. |
+| [`llm/hybrid.py`](../src/vault_sentinel/llm/hybrid.py) | `Untrusted` | `HybridLLMProvider` combining deterministic fast-path with automatic LLM escalation and duplicate-action loop recovery. |
+| [`llm/gemini.py`](../src/vault_sentinel/llm/gemini.py) | `Untrusted` | `GeminiProvider` using `google-genai` Interactions API (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature replay, retries). |
+| [`llm/local_openai.py`](../src/vault_sentinel/llm/local_openai.py) | `Untrusted` | `OpenAICompatibleProvider` for 100% offline Ollama / LM Studio / vLLM inference with defensive tool argument parsing. |
+| [`llm/deterministic.py`](../src/vault_sentinel/llm/deterministic.py) | `Untrusted` | `DeterministicRuleProvider` zero-API-key rule planner supporting 1-step & 2-step logins, overlays, adaptive policy negotiation, well-known discovery, HITL, and fast error abort. |
+| [`dashboard/`](../src/vault_sentinel/dashboard/) | `Presentation` | Loopback-only FastAPI app + strict-CSP vanilla HTML/CSS/JS security console with Autonomous Remediation modal. |
+| [`cli.py`](../src/vault_sentinel/cli.py) | `Presentation` | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `export-csv`, `shred`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`). |
