@@ -53,7 +53,7 @@ flowchart TB
         AGENT["BlindRotationAgent (Tool Loop + Clean Relogin Check)"]
         BROWSER["BlindBrowserSession (Playwright Direct fill())"]
         VAULT["LocalEncryptedVault (Argon2id + AES-256-GCM 0o600)"]
-        ADAPTERS["KeePassXC / Bitwarden Adapters & Multi-CSV Importer"]
+        ADAPTERS["KeePassXC / Bitwarden Adapters & CSV Import/Export"]
         DETECTORS["Detectors: HIBP k-Anonymity · Blind HMAC Hygiene · Email Alerts"]
         AUDIT["TamperEvidentAuditLog (SHA-256 Hash Chain)"]
     end
@@ -128,7 +128,7 @@ sequenceDiagram
 | **Adaptive Blind Browser Agent** | Supports 1-step & 2-step logins, **adaptive password policy negotiation** (`regenerate_candidate` when a site enforces max length or symbol restrictions), cookie/modal overlay dismissal, W3C `/.well-known/change-password` discovery, and **pinned same-origin iframe** inspection & direct `fill()`. |
 | **Autonomous Batch Remediation** | `RemediationOrchestrator` performs blind risk triage (`critical` -> `low`), executes prioritized multi-credential `auto-rotate` campaigns, automatically re-audits cross-site password reuse after rotations, and tracks Vault Health Score deltas. |
 | **Encrypted Local Vault & Adapters** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `fsync` + `os.replace`, `RLock` thread safety, nested `batch_write()`, master passphrase `rekey`, and pluggable **KeePassXC** / **Bitwarden** CLI adapters. |
-| **Multi-Manager CSV Import** | Imports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports (via CLI or in-memory via dashboard) with deduplication, URL normalization, and `--shred-source` secure deletion. |
+| **Multi-Manager CSV Import & Chrome Export** | Imports Chrome, Google Password Manager, Bitwarden, and Firefox CSV exports (via CLI or in-memory via dashboard) with deduplication, URL normalization, and `--shred-source`. Exports newly rotated passwords (or `--all` / `--handle` / `--since`) back to Google Password Manager's exact CSV format via trusted local CLI (`0o600` atomic write, `--wait-and-shred`, and `vault-sentinel shred`). |
 | **Multi-Source Leak Detection** | **HIBP k-Anonymity** (5-char SHA-1 prefix only, `Add-Padding: true`, retries, concurrent unique-prefix prefetch), **Blind Hygiene Audit** (keyed HMAC-SHA-256 reuse, entropy, predictable patterns, age), and **Google Alert / Breach Email Parser** (`.eml`/`.mbox`/IMAP with local PII stripping). |
 | **Anti-Phishing & Two-Phase Rotation** | Enforces HTTPS and exact/subdomain pinning on `allowed_domains` across redirects, child iframes, and post-MFA transitions; verifies re-login in a clean browser context before committing; archives prior/abandoned passwords to prevent lockouts. |
 | **Human-in-the-Loop (HITL)** | Automatically pauses on MFA/2FA/OTP or CAPTCHA gates and surfaces prompts in the CLI, live dashboard, or headed MCP browser window—never attempts to bypass security controls. |
@@ -189,6 +189,13 @@ vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault 
 
 # 100% local LLM via Ollama / LM Studio
 vault-sentinel rotate cred_0123456789ab --vault ~/.vault-sentinel/default.vault --provider local --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
+
+# Sync newly rotated passwords back to Chrome / Google Password Manager (0o600 + auto-shred on Enter/Ctrl+C)
+vault-sentinel export-csv ~/Downloads/chrome-sync.csv --vault ~/.vault-sentinel/default.vault --wait-and-shred
+
+# Or export specific handles / since a date and shred manually afterward:
+vault-sentinel export-csv ~/Downloads/chrome-sync.csv --vault ~/.vault-sentinel/default.vault --since 2026-12-05
+vault-sentinel shred ~/Downloads/chrome-sync.csv
 ```
 
 ### 4. Use with Antigravity (`agy`) or Gemini CLI (Zero API Key via MCP)
@@ -238,6 +245,8 @@ vault-sentinel verify-audit --audit-log ~/.vault-sentinel/audit.jsonl
 | `vault-sentinel rekey` | Re-encrypt the vault with a new master passphrase and fresh Argon2id salt. |
 | `vault-sentinel list` | Display risk-sorted blind credential views (`--filter`, `--json-out`). |
 | `vault-sentinel import-csv <path>` | Import Chrome/Google/Bitwarden/Firefox CSV with optional `--shred-source`. |
+| `vault-sentinel export-csv <path>` | Export rotated (or `--all` / `--handle` / `--since`) credentials to Chrome/Google Password Manager CSV (`0o600`) with optional `--wait-and-shred`. |
+| `vault-sentinel shred <path>` | Securely overwrite with random bytes & zeros, fsync, and delete a sensitive file (e.g., temporary CSV export). |
 | `vault-sentinel scan` | Run HIBP k-anonymity, blind hygiene audit, and local alert directory scan. |
 | `vault-sentinel parse-alert <eml>` | Strip PII from an `.eml` breach alert and flag matching vault handles. |
 | `vault-sentinel plan` | Generate a blind risk-ranked remediation plan (`--min-severity`, `--json-out`). |
@@ -268,7 +277,7 @@ vault-sentinel/
 │   ├── agent.py                 # BlindRotationAgent orchestration, tool loop & relogin check
 │   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
 │   ├── broker.py                # SecretBroker (domain pinning, two-phase & adaptive regen)
-│   ├── cli.py                   # Click CLI entrypoint (19 commands)
+│   ├── cli.py                   # Click CLI entrypoint (21 commands)
 │   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
 │   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
 │   ├── mcp_server.py            # Zero-knowledge stdio MCP server for Antigravity / MCP hosts
@@ -280,7 +289,7 @@ vault-sentinel/
 │   ├── dashboard/               # Loopback FastAPI app + strict-CSP static UI
 │   ├── detectors/               # HIBP k-anonymity, blind hygiene, email alert parser
 │   ├── llm/                     # Hybrid, Gemini Interactions API, Local OpenAI, Deterministic
-│   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer
+│   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer/exporter
 ├── tests/                       # Unit, adversarial zero-knowledge, MCP, & Playwright E2E suite
 ├── README.md
 └── SECURITY.md                  # Threat model, cryptographic spec, & anti-exfiltration controls

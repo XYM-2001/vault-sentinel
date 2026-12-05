@@ -52,7 +52,7 @@ flowchart TB
         subgraph STORAGE["Encrypted Storage & Audit"]
             VAULT["LocalEncryptedVault — Argon2id + AES-256-GCM 0o600"]
             ADAPTERS["External Adapters — KeePassXC & Bitwarden CLI"]
-            IMPORTER["ChromeCSVImporter — Chrome / Bitwarden / Firefox CSV"]
+            IMPORTER["ChromeCSVImporter & ChromeCSVExporter — CSV Sync + Shred"]
             AUDIT["TamperEvidentAuditLog — SHA-256 Hash Chain"]
         end
 
@@ -118,6 +118,7 @@ flowchart TB
 | **Trusted -> Dashboard / CLI** | `BlindCredentialView`, `ScanReport`, health score, active rotation stage, scrubbed audit entries | Any registered secret or encoded variant (URL, Base64, HTML, JSON) |
 | **Trusted -> HIBP API** | 5-character uppercase SHA-1 prefix + `Add-Padding: true` header | Full SHA-1 hash, plaintext password, usernames, site URLs |
 | **Trusted -> Target Website** | Plaintext credential injected directly into Playwright `locator.fill()` only when scheme + host satisfy `allowed_domains` | Injection on non-HTTPS remote hosts or open-redirected domains |
+| **Trusted Local CLI -> Export CSV** | `vault-sentinel export-csv` writes rotated credentials atomically (`0o600`) straight to a local file, locks/zeroes keys before `--wait-and-shred`, and logs blind metadata only | Plaintext export over MCP, web dashboard HTTP APIs, CLI stdout, or `audit.jsonl` |
 
 ---
 
@@ -339,7 +340,8 @@ flowchart LR
 | [`audit.py`](../src/vault_sentinel/audit.py) | Boundary | `TamperEvidentAuditLog` with SHA-256 hash chaining, `0o600` fsync writes, and full-chain verification. |
 | [`vault/local.py`](../src/vault_sentinel/vault/local.py) | Trusted | `LocalEncryptedVault` with `RLock`, nested `batch_write()`, atomic save, metadata CRUD, two-phase rotation, and master passphrase `rekey`. |
 | [`vault/adapters.py`](../src/vault_sentinel/vault/adapters.py) | Trusted | `KeePassXCAdapter` and `BitwardenAdapter` passing secrets strictly via stdin/env (never CLI argv). |
-| [`vault/importers.py`](../src/vault_sentinel/vault/importers.py) | Trusted | `ChromeCSVImporter` supporting Chrome, Google Password Manager, Bitwarden, and Firefox CSVs plus `--shred-source` secure deletion. |
+| [`vault/importers.py`](../src/vault_sentinel/vault/importers.py) | Trusted | `ChromeCSVImporter` supporting Chrome, Google Password Manager, Bitwarden, and Firefox CSVs plus `secure_shred_file()` overwrite-and-delete. |
+| [`vault/exporters.py`](../src/vault_sentinel/vault/exporters.py) | Trusted | `ChromeCSVExporter` exporting rotated (or filtered) entries in Chrome / Google Password Manager CSV format with atomic `0o600` writes and blind `ExportSummary` reporting. |
 | [`broker.py`](../src/vault_sentinel/broker.py) | Trusted | `SecretBroker` enforcing HTTPS & `allowed_domains` pinning (`is_url_allowed`), candidate generation, adaptive `regenerate_candidate()`, and controlled browser secret release. |
 | [`policy.py`](../src/vault_sentinel/policy.py) | Trusted | `parse_site_password_policy()` & `is_password_policy_rejection()` adapting candidate length and symbol pools to strict target-site validation rules. |
 | [`browser/blind_browser.py`](../src/vault_sentinel/browser/blind_browser.py) | Trusted | `BlindBrowserSession` using Playwright Chromium with visible-only unique CSS selectors, pinned child iframe inspection & direct `fill()`, overlay dismissal, W3C `/.well-known/change-password` probing, and HITL blocker detection. |
@@ -353,4 +355,4 @@ flowchart LR
 | [`daemon.py`](../src/vault_sentinel/daemon.py) | Trusted | `SentinelDaemon` periodic scanning with offline warning resilience and `generate_systemd_unit()`. |
 | [`mcp_server.py`](../src/vault_sentinel/mcp_server.py) | Boundary | Zero-dependency stdio JSON-RPC 2.0 MCP server (`VaultSentinelMCPServer`) exposing 17 blind triage & interactive browser rotation tools so Antigravity (`agy`) or Gemini CLI can act as the agentic brain with zero API key and zero plaintext leakage. |
 | [`dashboard/`](../src/vault_sentinel/dashboard/) | Presentation | Loopback-only FastAPI app + strict-CSP vanilla HTML/CSS/JS security console with Autonomous Remediation modal. |
-| [`cli.py`](../src/vault_sentinel/cli.py) | Presentation | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`). |
+| [`cli.py`](../src/vault_sentinel/cli.py) | Presentation | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `export-csv`, `shred`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`). |

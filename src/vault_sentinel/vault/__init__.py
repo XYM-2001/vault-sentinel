@@ -1,4 +1,4 @@
-"""Pluggable encrypted vault backends and credential importers."""
+"""Pluggable encrypted vault backends and credential importers/exporters."""
 
 from .adapters import BitwardenAdapter, KeePassXCAdapter
 from .base import (
@@ -8,13 +8,16 @@ from .base import (
     VaultLockedError,
     derive_domains_from_urls,
 )
-from .importers import ChromeCSVImporter, ImportSummary
+from .exporters import ChromeCSVExporter, ExportSummary
+from .importers import ChromeCSVImporter, ImportSummary, secure_shred_file
 from .local import LocalEncryptedVault
 
 __all__ = [
     "BitwardenAdapter",
+    "ChromeCSVExporter",
     "ChromeCSVImporter",
     "CredentialNotFoundError",
+    "ExportSummary",
     "ImportSummary",
     "KeePassXCAdapter",
     "LocalEncryptedVault",
@@ -22,4 +25,5 @@ __all__ = [
     "VaultError",
     "VaultLockedError",
     "derive_domains_from_urls",
+    "secure_shred_file",
 ]

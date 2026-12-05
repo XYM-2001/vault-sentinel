@@ -34,7 +34,8 @@ from .models import (
 from .orchestrator import RemediationOrchestrator, SeverityLevel
 from .redaction import RedactionFirewall
 from .vault.base import CredentialNotFoundError, VaultError, VaultLockedError
-from .vault.importers import ChromeCSVImporter
+from .vault.exporters import ChromeCSVExporter
+from .vault.importers import ChromeCSVImporter, secure_shred_file
 from .vault.local import LocalEncryptedVault
 
 
@@ -467,6 +468,165 @@ def import_csv(
         )
     finally:
         enc_vault.lock()
+
+
+@main.command("export-csv")
+@click.argument("output_path", type=click.Path(dir_okay=False))
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option(
+    "--all",
+    "export_all",
+    is_flag=True,
+    help="Export all vault credentials instead of only rotated ones.",
+)
+@click.option(
+    "--handle",
+    "handles",
+    multiple=True,
+    help="Export specific credential handle(s) (repeatable).",
+)
+@click.option(
+    "--since",
+    default=None,
+    help="Only export credentials rotated on or after this ISO-8601 UTC date/timestamp.",
+)
+@click.option("--overwrite", is_flag=True, help="Overwrite output CSV if it already exists.")
+@click.option(
+    "--wait-and-shred",
+    is_flag=True,
+    help="Pause while you import into Chrome / Google Password Manager, then securely shred the CSV.",
+)
+@click.option("--json-out", is_flag=True, help="Output blind ExportSummary JSON (never contains passwords).")
+@_handle_cli_errors
+def export_csv(
+    output_path: str,
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    export_all: bool,
+    handles: tuple[str, ...],
+    since: Optional[str],
+    overwrite: bool,
+    wait_and_shred: bool,
+    json_out: bool,
+) -> None:
+    """Export credentials to Chrome / Google Password Manager CSV format (0600, rotated-only by default)."""
+    if export_all and handles:
+        raise click.ClickException("Cannot combine --all with --handle.")
+    if export_all and since:
+        raise click.ClickException("Cannot combine --all with --since.")
+
+    rotated_only = not export_all and not handles
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    audit = broker.audit_log
+    try:
+        summary = ChromeCSVExporter.export_csv(
+            output_path,
+            enc_vault,
+            rotated_only=rotated_only,
+            handles=list(handles) if handles else None,
+            since=since,
+            overwrite=overwrite,
+        )
+    finally:
+        # Lock and zero derived key buffers immediately before any interactive wait.
+        enc_vault.lock()
+
+    if summary.exported_count == 0:
+        if json_out:
+            click.echo(json.dumps(summary.model_dump(), indent=2))
+            return
+        click.echo(
+            f"No matching credentials to export (skipped={summary.skipped_count}). "
+            "Rotate an account first, or pass --all or --handle <handle>."
+        )
+        return
+
+    dest = pathlib.Path(output_path)
+    exported_handles = [v.handle for v in summary.blind_views]
+    audit.log_event(
+        "vault.csv_exported",
+        details={
+            "exported_count": summary.exported_count,
+            "skipped_count": summary.skipped_count,
+            "rotated_only": rotated_only,
+            "since": since,
+            "handles": exported_handles,
+            "output_filename": dest.name,
+        },
+    )
+
+    if wait_and_shred:
+        msg_err = json_out
+        click.secho(
+            f"Exported {summary.exported_count} credential(s) to {dest} (mode 0600).",
+            fg="green",
+            err=msg_err,
+        )
+        click.echo(
+            "1. Open Chrome -> chrome://password-manager/settings -> Import passwords\n"
+            f"   (or https://passwords.google.com/options) and select: {dest}\n"
+            "2. Press Enter here once imported to securely shred the temporary CSV.",
+            err=msg_err,
+        )
+        try:
+            click.prompt(
+                "Press Enter when finished to shred CSV",
+                default="",
+                show_default=False,
+                err=msg_err,
+            )
+        finally:
+            if dest.exists():
+                secure_shred_file(dest)
+                summary.shredded = True
+                audit.log_event(
+                    "vault.csv_shredded",
+                    details={
+                        "output_filename": dest.name,
+                        "handles": exported_handles,
+                    },
+                )
+        if json_out:
+            click.echo(json.dumps(summary.model_dump(), indent=2))
+            return
+        click.secho(f"Securely shredded temporary CSV: {dest}", fg="green")
+        return
+
+    if json_out:
+        click.echo(json.dumps(summary.model_dump(), indent=2))
+        return
+
+    click.secho(
+        f"Exported {summary.exported_count} credential(s) to {dest} "
+        f"(skipped={summary.skipped_count}, mode 0600).",
+        fg="green",
+    )
+    click.echo(
+        "Next steps:\n"
+        f"  1. In Chrome, open chrome://password-manager/settings -> Import passwords -> select {dest}\n"
+        f"  2. Securely wipe the plaintext CSV afterward: vault-sentinel shred \"{dest}\""
+    )
+
+
+@main.command("shred")
+@click.argument("file_path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--yes", is_flag=True, help="Skip confirmation prompt.")
+@_handle_cli_errors
+def shred_cmd(file_path: str, audit_log: str, yes: bool) -> None:
+    """Securely overwrite with random bytes & zeros, fsync, and delete a sensitive file (e.g., CSV export)."""
+    target = pathlib.Path(file_path)
+    if not yes:
+        click.confirm(f"Permanently shred and delete {target}?", abort=True)
+    secure_shred_file(target)
+    TamperEvidentAuditLog(audit_log).log_event(
+        "vault.file_shredded",
+        details={"filename": target.name},
+    )
+    click.secho(f"Securely shredded {target}", fg="green")
 
 
 @main.command()

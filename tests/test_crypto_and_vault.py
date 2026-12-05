@@ -23,6 +23,7 @@ from vault_sentinel.crypto import (
 from vault_sentinel.redaction import RedactionFirewall
 from vault_sentinel.vault import (
     BitwardenAdapter,
+    ChromeCSVExporter,
     ChromeCSVImporter,
     KeePassXCAdapter,
     LocalEncryptedVault,
@@ -289,3 +290,109 @@ class CryptoAndVaultTests(unittest.TestCase):
             self.assertEqual(summary.skipped_invalid, 1)
             self.assertEqual(summary.blind_views[0].login_url, "https://portal.example.test/auth")
             self.assertEqual(summary.blind_views[0].allowed_domains, ["portal.example.test"])
+
+    def test_chrome_csv_export_rotated_only_since_handles_and_roundtrip(self) -> None:
+        import csv as _csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "export_src.vault"
+            vault = LocalEncryptedVault.create(vpath, "Master!Export123", kdf_params=FAST_TEST_KDF)
+
+            unrotated = vault.add_entry(
+                site_name="UnrotatedSite",
+                login_url="https://unrotated.example.test/login",
+                username="unrot@example.com",
+                password="UnrotPass!111",
+                notes_redacted="stay private",
+            )
+            rotated_a = vault.add_entry(
+                site_name="AlphaSite",
+                login_url="https://alpha.example.test/login",
+                username="alpha@example.com",
+                password="OldAlphaPass!1",
+                notes_redacted="primary",
+            )
+            rotated_b = vault.add_entry(
+                site_name="BetaSite",
+                login_url="https://beta.example.test/signin",
+                username="beta@example.com",
+                password="OldBetaPass!2",
+            )
+
+            # Rotate Alpha (with special CSV chars in password) and Beta
+            special_pw = '=+Rot,New"Alpha!99'
+            vault.prepare_pending_password(rotated_a.handle, special_pw)
+            vault.commit_rotation(rotated_a.handle)
+            vault.prepare_pending_password(rotated_b.handle, "RotNewBeta!88")
+            vault.commit_rotation(rotated_b.handle)
+
+            out_csv = pathlib.Path(tmp) / "chrome_sync.csv"
+            summary = ChromeCSVExporter.export_csv(out_csv, vault, rotated_only=True)
+            self.assertEqual(summary.exported_count, 2)
+            self.assertEqual(summary.skipped_count, 1)
+            self.assertEqual(summary.output_path, str(out_csv))
+            self.assertFalse(summary.shredded)
+
+            # Blind summary must never contain plaintext passwords or raw usernames
+            summary_json = json.dumps(summary.model_dump())
+            self.assertNotIn(special_pw, summary_json)
+            self.assertNotIn("RotNewBeta!88", summary_json)
+            self.assertNotIn("alpha@example.com", summary_json)
+            self.assertNotIn("beta@example.com", summary_json)
+
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(out_csv.stat().st_mode), 0o600)
+
+            # Verify exact Chrome / Google Password Manager schema and verbatim password
+            with open(out_csv, encoding="utf-8", newline="") as fh:
+                rows = list(_csv.reader(fh))
+            self.assertEqual(rows[0], ["name", "url", "username", "password", "note"])
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(
+                rows[1],
+                ["AlphaSite", "https://alpha.example.test/login", "alpha@example.com", special_pw, "primary"],
+            )
+            self.assertEqual(
+                rows[2],
+                ["BetaSite", "https://beta.example.test/signin", "beta@example.com", "RotNewBeta!88", ""],
+            )
+
+            # Refuses to overwrite existing file unless overwrite=True
+            with self.assertRaises(ValueError):
+                ChromeCSVExporter.export_csv(out_csv, vault, rotated_only=True, overwrite=False)
+
+            # Future --since returns 0 and does not create a file
+            future_csv = pathlib.Path(tmp) / "future.csv"
+            empty_summary = ChromeCSVExporter.export_csv(
+                future_csv,
+                vault,
+                rotated_only=True,
+                since="2099-01-01T00:00:00Z",
+            )
+            self.assertEqual(empty_summary.exported_count, 0)
+            self.assertIsNone(empty_summary.output_path)
+            self.assertFalse(future_csv.exists())
+
+            # Explicit handle export works even for unrotated entries
+            single_csv = pathlib.Path(tmp) / "single.csv"
+            single_summary = ChromeCSVExporter.export_csv(
+                single_csv,
+                vault,
+                rotated_only=False,
+                handles=[unrotated.handle],
+            )
+            self.assertEqual(single_summary.exported_count, 1)
+            self.assertEqual(single_summary.blind_views[0].handle, unrotated.handle)
+
+            # Round-trip import into a brand-new vault matches verbatim
+            dst_vpath = pathlib.Path(tmp) / "roundtrip.vault"
+            dst_vault = LocalEncryptedVault.create(dst_vpath, "Master!Dest456", kdf_params=FAST_TEST_KDF)
+            imp_summary = ChromeCSVImporter.import_csv(out_csv, dst_vault, shred_source=True)
+            self.assertEqual(imp_summary.imported_count, 2)
+            self.assertFalse(out_csv.exists())
+            reimported = {e.site_name: e for e in dst_vault.iter_trusted_entries()}
+            self.assertEqual(reimported["AlphaSite"].current_password, special_pw)
+            self.assertEqual(reimported["AlphaSite"].username, "alpha@example.com")
+            self.assertEqual(reimported["BetaSite"].current_password, "RotNewBeta!88")
+            vault.lock()
+            dst_vault.lock()

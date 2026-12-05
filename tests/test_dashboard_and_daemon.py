@@ -223,6 +223,132 @@ class DashboardDaemonAndCliTests(unittest.TestCase):
             self.assertEqual(r_ver.exit_code, 0, msg=r_ver.output)
             self.assertIn("verified OK", r_ver.output)
 
+    def test_cli_export_csv_wait_and_shred_and_audit(self) -> None:
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = pathlib.Path(tmp) / "exp.vault"
+            apath = pathlib.Path(tmp) / "exp_audit.jsonl"
+            env = {
+                **os.environ,
+                "VS_TEST_MASTER": "ExportMaster!2026",
+                "VAULT_SENTINEL_FAST_KDF": "1",
+            }
+            vault = LocalEncryptedVault.create(
+                vpath,
+                "ExportMaster!2026",
+                kdf_params=FAST_TEST_KDF,
+            )
+            unrot = vault.add_entry(
+                site_name="KeepLocal",
+                login_url="https://keeplocal.example.test/login",
+                username="local_only@example.com",
+                password="LocalOnlyPass!11",
+            )
+            rot = vault.add_entry(
+                site_name="SyncGoogle",
+                login_url="https://syncgoogle.example.test/login",
+                username="sync_user@example.com",
+                password="OldSyncPass!11",
+            )
+            vault.prepare_pending_password(rot.handle, "NewRotatedSync!99")
+            vault.commit_rotation(rot.handle)
+            vault.lock()
+
+            # Default export-csv exports only rotated credentials and never echoes secrets
+            out1 = pathlib.Path(tmp) / "rotated.csv"
+            r_exp = runner.invoke(
+                cli_main,
+                [
+                    "export-csv",
+                    str(out1),
+                    "--vault",
+                    str(vpath),
+                    "--audit-log",
+                    str(apath),
+                    "--passphrase-env",
+                    "VS_TEST_MASTER",
+                ],
+                env=env,
+            )
+            self.assertEqual(r_exp.exit_code, 0, msg=r_exp.output)
+            self.assertNotIn("NewRotatedSync!99", r_exp.output)
+            self.assertNotIn("sync_user@example.com", r_exp.output)
+            self.assertTrue(out1.exists())
+            csv_content = out1.read_text(encoding="utf-8")
+            self.assertIn("NewRotatedSync!99", csv_content)
+            self.assertNotIn("LocalOnlyPass!11", csv_content)
+
+            # Shred command removes the exported CSV securely
+            r_shred = runner.invoke(
+                cli_main,
+                ["shred", str(out1), "--audit-log", str(apath), "--yes"],
+                env=env,
+            )
+            self.assertEqual(r_shred.exit_code, 0, msg=r_shred.output)
+            self.assertFalse(out1.exists())
+
+            # --all --wait-and-shred --json-out exports both, shreds on Enter, never leaks secrets
+            out2 = pathlib.Path(tmp) / "all_sync.csv"
+            r_wait = runner.invoke(
+                cli_main,
+                [
+                    "export-csv",
+                    str(out2),
+                    "--vault",
+                    str(vpath),
+                    "--audit-log",
+                    str(apath),
+                    "--passphrase-env",
+                    "VS_TEST_MASTER",
+                    "--all",
+                    "--wait-and-shred",
+                    "--json-out",
+                ],
+                input="\n",
+                env=env,
+            )
+            self.assertEqual(r_wait.exit_code, 0, msg=r_wait.output)
+            self.assertFalse(out2.exists())
+            self.assertNotIn("NewRotatedSync!99", r_wait.output)
+            self.assertNotIn("LocalOnlyPass!11", r_wait.output)
+            self.assertNotIn("sync_user@example.com", r_wait.output)
+            # Extract JSON block from stdout (prompt messages go to stderr when --json-out is set)
+            json_start = r_wait.output.find("{")
+            summary_data = json.loads(r_wait.output[json_start:])
+            self.assertEqual(summary_data["exported_count"], 2)
+            self.assertTrue(summary_data["shredded"])
+
+            # Conflicting flags fail cleanly
+            r_conflict = runner.invoke(
+                cli_main,
+                [
+                    "export-csv",
+                    str(out2),
+                    "--vault",
+                    str(vpath),
+                    "--passphrase-env",
+                    "VS_TEST_MASTER",
+                    "--all",
+                    "--handle",
+                    unrot.handle,
+                ],
+                env=env,
+            )
+            self.assertNotEqual(r_conflict.exit_code, 0)
+
+            # Audit log chain remains valid and contains zero plaintext secrets
+            audit_text = apath.read_text(encoding="utf-8")
+            self.assertNotIn("NewRotatedSync!99", audit_text)
+            self.assertNotIn("LocalOnlyPass!11", audit_text)
+            self.assertNotIn("sync_user@example.com", audit_text)
+            self.assertIn("vault.csv_exported", audit_text)
+            self.assertIn("vault.csv_shredded", audit_text)
+            self.assertIn("vault.file_shredded", audit_text)
+
+            r_ver = runner.invoke(cli_main, ["verify-audit", "--audit-log", str(apath)], env=env)
+            self.assertEqual(r_ver.exit_code, 0, msg=r_ver.output)
+            self.assertIn("verified OK", r_ver.output)
+
     def test_dashboard_hitl_queue_and_respond(self) -> None:
         from vault_sentinel.models import RotationResult
 

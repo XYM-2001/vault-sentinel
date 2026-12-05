@@ -89,6 +89,10 @@ flowchart TB
    - Enforces `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
    - Protects all `/api/*` routes with a random 32-byte per-session `X-Sentinel-Token` verified in constant time.
 
+8. **Minimized Plaintext CSV Export & Guaranteed Shredding**
+   - `vault-sentinel export-csv` executes strictly inside the trusted local CLI (never exposed via MCP tools or the local web dashboard) and never prints plaintext passwords to stdout or audit logs.
+   - Defaults to **rotated-only** credentials, writes atomically with `0o600` permissions, locks and zeroes derived vault key buffers before pausing in `--wait-and-shred` mode, and shreds the temporary CSV (random bytes + zeros + `fsync` + `unlink`) on completion or Ctrl+C abort.
+
 ---
 
 ## Threat-to-Mitigation Matrix
@@ -103,6 +107,7 @@ flowchart TB
 | **Offline Vault Theft / Tampering** | Unauthorized local read or ciphertext modification of `default.vault` | `0o600` file permissions + Argon2id (64 MiB) + AES-256-GCM authenticated encryption with AAD |
 | **Audit Log Forgery** | Attacker alters or deletes past security events in `audit.jsonl` | SHA-256 hash-chained JSONL verified by `vault-sentinel verify-audit` and `/api/audit` |
 | **Accidental PII Commit to Repo** | Developer commits `.vault`, `.csv`, `.eml`, keys, or real email addresses | `scripts/check_no_pii.py` guard enforced in unit tests and CI |
+| **Lingering Plaintext Export CSV** | Temporary Chrome sync CSV left on disk after importing rotated passwords | `export-csv` defaults to rotated-only + `0o600` atomic writes + `--wait-and-shred` (`finally:` shred on Enter/Ctrl+C) + standalone `vault-sentinel shred` |
 
 > [!CAUTION]
 > Never commit `.vault`, `.kdbx`, `.csv`, `.eml`, `.mbox`, `.env`, or private key files to version control. Always run `python3 scripts/check_no_pii.py` before pushing changes.
