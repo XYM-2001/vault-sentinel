@@ -21,6 +21,7 @@ from .daemon import SentinelDaemon, generate_systemd_unit
 from .dashboard.app import assert_loopback_host, create_dashboard_app, run_dashboard
 from .detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
 from .detectors.hygiene import PasswordHygieneAuditor
+from .launcher import install_cli_shim, uninstall_cli_shim
 from .llm.base import LLMProvider
 from .llm.deterministic import DeterministicRuleProvider
 from .llm.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider
@@ -80,12 +81,34 @@ def _handle_cli_errors(fn: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
+def _read_passphrase_file(path_str: str) -> str:
+    p = pathlib.Path(path_str).expanduser()
+    if not p.exists():
+        raise click.ClickException(f"Passphrase file not found: {p}")
+    try:
+        mode = stat.S_IMODE(p.stat().st_mode)
+        if os.name != "nt" and (mode & 0o077):
+            click.echo(
+                f"Warning: passphrase file {p} has overly permissive mode {oct(mode)}; recommend chmod 600.",
+                err=True,
+            )
+    except OSError:
+        pass
+    val = p.read_text(encoding="utf-8").rstrip("\r\n")
+    if not val:
+        raise click.ClickException(f"Passphrase file is empty: {p}")
+    return val
+
+
 def _resolve_passphrase(
     passphrase_env: Optional[str],
     *,
+    passphrase_file: Optional[str] = None,
     confirm: bool = False,
     prompt_text: str = "Master passphrase",
 ) -> str:
+    if passphrase_file:
+        return _read_passphrase_file(passphrase_file)
     if passphrase_env:
         val = os.environ.get(passphrase_env, "")
         if val:
@@ -94,6 +117,9 @@ def _resolve_passphrase(
         default_env_val = os.environ.get("VAULT_SENTINEL_PASSPHRASE", "")
         if default_env_val:
             return default_env_val
+        default_file_val = os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
+        if default_file_val:
+            return _read_passphrase_file(default_file_val)
     return click.prompt(prompt_text, hide_input=True, confirmation_prompt=confirm)
 
 
@@ -101,8 +127,9 @@ def _open_broker(
     vault_path: str,
     audit_log_path: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str] = None,
 ) -> tuple[LocalEncryptedVault, SecretBroker]:
-    passphrase = _resolve_passphrase(passphrase_env, confirm=False)
+    passphrase = _resolve_passphrase(passphrase_env, passphrase_file=passphrase_file, confirm=False)
     firewall = RedactionFirewall()
     audit_log = TamperEvidentAuditLog(audit_log_path, firewall=firewall)
     vault = LocalEncryptedVault.open(vault_path, passphrase, firewall=firewall)
@@ -287,35 +314,58 @@ def edit(
 
 
 @main.command()
-@click.argument("handle")
+@click.argument("handles", nargs=-1, required=True)
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--yes", is_flag=True, help="Skip confirmation prompt.")
 @_handle_cli_errors
 def remove(
-    handle: str,
+    handles: tuple[str, ...],
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     yes: bool,
 ) -> None:
-    """Remove a credential from the encrypted vault."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    """Remove one or more credentials from the encrypted vault."""
+    unique_handles = list(dict.fromkeys(h.strip() for h in handles if h and h.strip()))
+    if not unique_handles:
+        raise click.ClickException("Provide at least one credential handle to remove.")
+
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
-        view = broker.get_credential_view(handle)
+        views = [broker.get_credential_view(h) for h in unique_handles]
         if not yes:
-            click.confirm(
-                f"Delete {view.handle} ({view.site_name}, {view.username_masked}) from vault?",
-                abort=True,
-            )
-        removed = enc_vault.delete_entry(handle)
-        broker.audit_log.log_event(
-            "vault.entry_deleted",
-            handle=handle,
-            details={"site_name": removed.site_name},
-        )
-        click.echo(f"Removed handle={removed.handle} site={removed.site_name}")
+            if len(views) == 1:
+                v = views[0]
+                prompt_msg = f"Delete {v.handle} ({v.site_name}, {v.username_masked}) from vault?"
+            else:
+                listing = ", ".join(f"{v.handle} ({v.site_name})" for v in views)
+                prompt_msg = f"Delete {len(views)} credentials from vault: {listing}?"
+            click.confirm(prompt_msg, abort=True)
+
+        removed_views = []
+        with enc_vault.batch_write():
+            for h in unique_handles:
+                removed = enc_vault.delete_entry(h)
+                removed_views.append(removed)
+                broker.audit_log.log_event(
+                    "vault.entry_deleted",
+                    handle=h,
+                    details={"site_name": removed.site_name},
+                )
+
+        if enc_vault.list_blind_views():
+            PasswordHygieneAuditor().audit_vault(enc_vault)
+
+        for removed in removed_views:
+            click.echo(f"Removed handle={removed.handle} site={removed.site_name}")
+
+        remaining = broker.list_credentials()
+        score = compute_vault_health_score(remaining)
+        click.echo(f"Vault Health: {score}/100 ({len(remaining)} credential(s) remaining)")
     finally:
         enc_vault.lock()
 
@@ -351,6 +401,7 @@ def rekey(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option(
     "--filter",
     "status_filter",
@@ -364,11 +415,12 @@ def list_cmd(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     status_filter: str,
     json_out: bool,
 ) -> None:
     """List vault credentials as blind metadata handles (never passwords)."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         views = broker.list_credentials()
 
@@ -441,6 +493,7 @@ def list_cmd(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--shred-source", is_flag=True, help="Securely overwrite and delete CSV after import.")
 @click.option(
     "--update-existing",
@@ -453,11 +506,12 @@ def import_csv(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     shred_source: bool,
     update_existing: bool,
 ) -> None:
     """Import Chrome / Google Password Manager / Bitwarden / Firefox CSV export."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         summary = ChromeCSVImporter.import_csv(
             csv_path,
@@ -492,6 +546,7 @@ def import_csv(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option(
     "--all",
     "export_all",
@@ -522,6 +577,7 @@ def export_csv(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     export_all: bool,
     handles: tuple[str, ...],
     since: Optional[str],
@@ -536,7 +592,7 @@ def export_csv(
         raise click.ClickException("Cannot combine --all with --since.")
 
     rotated_only = not export_all and not handles
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     audit = broker.audit_log
     try:
         summary = ChromeCSVExporter.export_csv(
@@ -650,6 +706,7 @@ def shred_cmd(file_path: str, audit_log: str, yes: bool) -> None:
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--alerts-dir", default=None, help="Directory of exported .eml / .mbox alerts.")
 @click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup.")
 @click.option("--json-out", is_flag=True, help="Output ScanReport JSON.")
@@ -658,12 +715,13 @@ def scan(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     alerts_dir: Optional[str],
     no_hibp: bool,
     json_out: bool,
 ) -> None:
     """Run HIBP k-anonymity, blind hygiene audit, and optional local alert scanning."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         daemon = SentinelDaemon(
             broker,
@@ -733,6 +791,7 @@ def parse_alert(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option(
     "--provider",
     type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
@@ -761,6 +820,7 @@ def rotate(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     provider: str,
     model: Optional[str],
     base_url: str,
@@ -775,7 +835,7 @@ def rotate(
     json_out: bool,
 ) -> None:
     """Rotate a credential using the blind browser agent."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         llm = _make_llm_factory(provider, model, base_url)()
         agent = BlindRotationAgent(
@@ -821,6 +881,7 @@ def rotate(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--length", default=24, show_default=True, type=click.IntRange(8, 128), help="Generated password length.")
 @click.option("--no-symbols", is_flag=True, help="Exclude symbols when generating candidate password.")
 @click.option("--verify-hibp", is_flag=True, help="Check generated candidate against HIBP k-anonymity.")
@@ -843,6 +904,7 @@ def rotate_assisted(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     length: int,
     no_symbols: bool,
     verify_hibp: bool,
@@ -851,7 +913,7 @@ def rotate_assisted(
     custom_password: bool,
 ) -> None:
     """Rotate a credential in your real system browser with an auto-clearing local clipboard."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     clipboard = EphemeralClipboard()
     staged = False
     finished = False
@@ -962,6 +1024,7 @@ def rotate_assisted(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option(
     "--min-severity",
     type=click.Choice(["critical", "high", "medium", "low"]),
@@ -975,12 +1038,13 @@ def plan_cmd(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     min_severity: SeverityLevel,
     include_healthy: bool,
     json_out: bool,
 ) -> None:
     """Generate a blind risk-ranked remediation plan across the vault."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         orchestrator = RemediationOrchestrator(broker, lambda: DeterministicRuleProvider())
         plan = orchestrator.plan_remediation(
@@ -1012,6 +1076,7 @@ def plan_cmd(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option(
     "--min-severity",
     type=click.Choice(["critical", "high", "medium", "low"]),
@@ -1047,6 +1112,7 @@ def auto_rotate(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     min_severity: SeverityLevel,
     limit: Optional[int],
     provider: str,
@@ -1064,7 +1130,7 @@ def auto_rotate(
     json_out: bool,
 ) -> None:
     """Autonomously triage and rotate at-risk credentials in priority order."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         llm_factory = _make_llm_factory(provider, model, base_url)
         orchestrator = RemediationOrchestrator(
@@ -1210,12 +1276,14 @@ def dashboard(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--json-out", is_flag=True, help="Print diagnostics as JSON.")
 @_handle_cli_errors
 def status_cmd(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     json_out: bool,
 ) -> None:
     """Inspect vault posture, audit integrity, Playwright browser, and LLM readiness."""
@@ -1236,6 +1304,7 @@ def status_cmd(
         if passphrase_env
         else os.environ.get("VAULT_SENTINEL_PASSPHRASE", "")
     )
+    pass_file_val = passphrase_file or os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
     vault_info: dict[str, Any] = {
         "exists": vault_path.exists(),
         "unlocked": False,
@@ -1243,8 +1312,8 @@ def status_cmd(
         "total_credentials": None,
         "compromised_count": None,
     }
-    if vault_path.exists() and pass_env_val:
-        enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    if vault_path.exists() and (pass_env_val or pass_file_val):
+        enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
         try:
             views = broker.list_credentials()
             vault_info = {
@@ -1292,23 +1361,9 @@ def _resolve_mcp_passphrase(
     passphrase_file: Optional[str],
 ) -> str:
     """Resolve vault passphrase non-interactively without touching stdio JSON-RPC."""
-    if passphrase_file:
-        p = pathlib.Path(passphrase_file).expanduser()
-        if not p.exists():
-            raise click.ClickException(f"Passphrase file not found: {p}")
-        try:
-            mode = stat.S_IMODE(p.stat().st_mode)
-            if mode & 0o077:
-                click.echo(
-                    f"Warning: passphrase file {p} has overly permissive mode {oct(mode)}; recommend chmod 600.",
-                    err=True,
-                )
-        except OSError:
-            pass
-        val = p.read_text(encoding="utf-8").rstrip("\r\n")
-        if not val:
-            raise click.ClickException(f"Passphrase file is empty: {p}")
-        return val
+    effective_file = passphrase_file or os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
+    if effective_file:
+        return _read_passphrase_file(effective_file)
 
     env_name = passphrase_env or "VAULT_SENTINEL_PASSPHRASE"
     val = os.environ.get(env_name, "")
@@ -1446,3 +1501,53 @@ def verify_audit(audit_log: str) -> None:
     for err in errors:
         click.echo(f"ERROR: {err}", err=True)
     raise SystemExit(1)
+
+
+@main.command("install-cli")
+@click.option("--bin-dir", default=None, help="Directory to place the global launcher shim.")
+@click.option("--target", default=None, help="Explicit path to venv vault-sentinel executable.")
+@click.option("--no-path", is_flag=True, help="Do not modify User PATH (Windows).")
+@_handle_cli_errors
+def install_cli_cmd(
+    bin_dir: Optional[str],
+    target: Optional[str],
+    no_path: bool,
+) -> None:
+    """Install a global 'vault-sentinel' launcher so you never need to activate .venv."""
+    res = install_cli_shim(
+        bin_dir=bin_dir,
+        target=target,
+        update_path=not no_path,
+    )
+    click.secho(f"Installed global CLI launcher: {res.shim_path}", fg="green")
+    click.echo(f"Target executable : {res.target}")
+    if res.path_updated:
+        click.secho(
+            f"Added {res.bin_dir} to your User PATH. Open a new terminal and run 'vault-sentinel --help'.",
+            fg="green",
+        )
+    elif res.already_on_path:
+        click.echo(f"PATH status       : {res.bin_dir} is already on PATH.")
+    elif res.shell_hint:
+        click.echo(f"Add to your shell profile (~/.zshrc or ~/.bashrc):\n  {res.shell_hint}")
+
+
+@main.command("uninstall-cli")
+@click.option("--bin-dir", default=None, help="Directory containing the launcher shim.")
+@click.option("--keep-path", is_flag=True, help="Keep bin directory in User PATH.")
+@_handle_cli_errors
+def uninstall_cli_cmd(
+    bin_dir: Optional[str],
+    keep_path: bool,
+) -> None:
+    """Remove the global 'vault-sentinel' launcher shim."""
+    res = uninstall_cli_shim(
+        bin_dir=bin_dir,
+        update_path=not keep_path,
+    )
+    if res.removed:
+        click.secho(f"Removed {res.shim_path}", fg="green")
+        if res.path_updated:
+            click.echo("Removed launcher directory from User PATH.")
+    else:
+        click.echo(res.reason)

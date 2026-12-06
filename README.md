@@ -66,22 +66,40 @@ For component diagrams, state machines, and trust boundaries, see **[docs/ARCHIT
 
 ## Quickstart
 
-### 1. Install
+### 1. Install (Zero-Venv Setup — Recommended)
+
+Run the one-command installer once. It creates an isolated `.venv`, installs Playwright Chromium, and registers a global `vault-sentinel` launcher so you **never have to activate `.venv` again**:
+
+```powershell
+# Windows PowerShell
+.\scripts\install.ps1
+```
 
 ```bash
+# macOS / Linux
+./scripts/install.sh
+```
+
+<details>
+<summary><strong>Alternative: pipx / uv tool or Manual Virtualenv + install-cli</strong></summary>
+
+```bash
+# Option A: Install globally via pipx or uv
+pipx install . && playwright install chromium
+# or: uv tool install . && playwright install chromium
+
+# Option B: Manual virtualenv + built-in global shim
 python -m venv .venv
-
-# macOS / Linux:
-source .venv/bin/activate
-# Windows PowerShell:
-# .venv\Scripts\Activate.ps1
-
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 python -m playwright install chromium
+vault-sentinel install-cli       # Adds global launcher (no venv activation needed afterward)
 
 # Optional: enable direct Gemini Interactions API planner
 pip install -e ".[gemini]"
 ```
+
+</details>
 
 ### 2. Initialize & Import
 
@@ -92,7 +110,7 @@ vault-sentinel status
 ```
 
 > [!TIP]
-> By default, Vault Sentinel stores your encrypted vault at `~/.vault-sentinel/default.vault` and audit log at `~/.vault-sentinel/audit.jsonl`. Override defaults anytime with `--vault` / `--audit-log` or set `VAULT_SENTINEL_VAULT`, `VAULT_SENTINEL_AUDIT_LOG`, and `VAULT_SENTINEL_PASSPHRASE`.
+> By default, Vault Sentinel stores your encrypted vault at `~/.vault-sentinel/default.vault` and audit log at `~/.vault-sentinel/audit.jsonl`. Override defaults anytime with `--vault` / `--audit-log`, or avoid repeated passphrase prompts with `--passphrase-file ~/.vault-sentinel/passphrase.txt` (or `VAULT_SENTINEL_VAULT`, `VAULT_SENTINEL_AUDIT_LOG`, `VAULT_SENTINEL_PASSPHRASE`, and `VAULT_SENTINEL_PASSPHRASE_FILE`).
 
 ### 3. Scan & Triage
 
@@ -213,7 +231,7 @@ sequenceDiagram
 | `vault-sentinel init` | Create a new `Argon2id` + `AES-256-GCM` encrypted vault (`0o600`). |
 | `vault-sentinel add` | Add a credential interactively or via `--password-env` (never echoes secrets). |
 | `vault-sentinel edit <handle>` | Update site name, login/change URLs, pinned domains, or non-secret notes. |
-| `vault-sentinel remove <handle>` | Delete an entry and reconcile unused secrets out of `RedactionFirewall`. |
+| `vault-sentinel remove <handle>...` | Delete one or more entries, re-audit reuse, and reconcile unused secrets out of `RedactionFirewall`. |
 | `vault-sentinel rekey` | Re-encrypt the vault with a new master passphrase and fresh `Argon2id` salt. |
 | `vault-sentinel list` | Display risk-sorted blind credential views (`--filter`, `--json-out`). |
 | `vault-sentinel status` | Inspect Vault Health Score, audit chain integrity, Playwright, and LLM readiness. |
@@ -247,6 +265,8 @@ sequenceDiagram
 | `vault-sentinel dashboard` | Launch loopback-only FastAPI dashboard (`--provider`, `--no-hibp`, `--open`). |
 | `vault-sentinel daemon` | Run periodic background scanning (`--interval`, `--once`, `--alerts-dir`). |
 | `vault-sentinel systemd-unit` | Print a `systemd --user` service unit template for `daemon`. |
+| `vault-sentinel install-cli` | Install a global `vault-sentinel` launcher shim so you never need to activate `.venv`. |
+| `vault-sentinel uninstall-cli` | Remove the managed global `vault-sentinel` launcher shim. |
 | `vault-sentinel verify-audit` | Recompute and verify the `SHA-256` hash chain of `audit.jsonl`. |
 
 ---
@@ -259,15 +279,18 @@ vault-sentinel/
 ├── docs/
 │   └── ARCHITECTURE.md          # System design, state machines & data-flow graphs
 ├── scripts/
-│   └── check_no_pii.py          # Repository privacy & secret scanner
+│   ├── check_no_pii.py          # Repository privacy & secret scanner
+│   ├── install.ps1              # One-command Windows installer + global CLI shim
+│   └── install.sh               # One-command macOS/Linux installer + global CLI shim
 ├── src/vault_sentinel/
 │   ├── agent.py                 # BlindRotationAgent orchestration, tool loop & relogin check
 │   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
 │   ├── broker.py                # SecretBroker (domain pinning, two-phase & adaptive regen)
-│   ├── cli.py                   # Click CLI entrypoint (22 commands)
+│   ├── cli.py                   # Click CLI entrypoint (24 commands)
 │   ├── clipboard.py             # EphemeralClipboard (SHA-256-guarded auto-clearing local clipboard)
 │   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
 │   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
+│   ├── launcher.py              # Zero-venv cross-platform global CLI shim installer
 │   ├── mcp_server.py            # Zero-knowledge stdio MCP server for Antigravity / MCP hosts
 │   ├── models.py                # VaultEntry, BlindCredentialView, Remediation & Health models
 │   ├── orchestrator.py          # Blind risk triage & autonomous batch remediation campaigns
