@@ -14,12 +14,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from ..agent import BlindRotationAgent
-from ..broker import SecretBroker
+from ..briefing import SecurityBriefingService
+from ..broker import DomainPinningError, SecretBroker
+from ..clipboard import ClipboardError, DEFAULT_CLIPBOARD_TTL_SECONDS, EphemeralClipboard
 from ..crypto import generate_secure_password
 from ..daemon import SentinelDaemon
 from ..detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
 from ..detectors.hygiene import PasswordHygieneAuditor
-from ..identity import IdentityShieldService
+from ..identity import IdentityCopyField, IdentityShieldService
 from ..llm.base import LLMProvider
 from ..llm.deterministic import DeterministicRuleProvider
 from ..models import (
@@ -155,6 +157,30 @@ class BrokerStatusRequest(BaseModel):
     notes: str = ""
 
 
+class IdentityClipboardCopyRequest(BaseModel):
+    field: IdentityCopyField
+    broker_id: Optional[str] = None
+    ttl_seconds: int = Field(default=DEFAULT_CLIPBOARD_TTL_SECONDS, ge=5, le=300)
+
+
+class AssistedStartRequest(BaseModel):
+    length: int = Field(default=24, ge=8, le=128)
+    include_symbols: bool = True
+    verify_hibp: bool = False
+    copy_to_clipboard: bool = True
+    clipboard_ttl_seconds: int = Field(default=DEFAULT_CLIPBOARD_TTL_SECONDS, ge=5, le=300)
+
+
+class AssistedCopyRequest(BaseModel):
+    slot: Literal["pending_password", "current_password", "username"] = "pending_password"
+    regenerate: bool = False
+    clipboard_ttl_seconds: int = Field(default=DEFAULT_CLIPBOARD_TTL_SECONDS, ge=5, le=300)
+
+
+class AssistedFinishRequest(BaseModel):
+    success: bool
+
+
 class HitlCoordinator:
     """Coordinates paused Playwright rotations with dashboard approvals."""
 
@@ -201,15 +227,20 @@ def create_dashboard_app(
     llm_factory: Optional[Callable[[], LLMProvider]] = None,
     provider_name: str = "deterministic",
     headless: bool = True,
+    clipboard: Optional[EphemeralClipboard] = None,
 ) -> FastAPI:
     token = auth_token or secrets.token_urlsafe(32)
     coordinator = hitl_coordinator or HitlCoordinator()
     active_rotations: dict[str, dict[str, Any]] = {}
+    assisted_sessions: dict[str, dict[str, Any]] = {}
+    ephemeral_clip = clipboard or EphemeralClipboard()
 
     app = FastAPI(title="Vault Sentinel Local Dashboard", docs_url=None, redoc_url=None)
     app.state.auth_token = token
     app.state.hitl_coordinator = coordinator
     app.state.active_rotations = active_rotations
+    app.state.assisted_sessions = assisted_sessions
+    app.state.clipboard = ephemeral_clip
     app.state.provider_name = provider_name
 
     @app.middleware("http")
@@ -673,6 +704,203 @@ def create_dashboard_app(
             return identity_service.update_broker_status(broker_id, body.status, notes=body.notes)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    briefing_service = SecurityBriefingService(broker)
+
+    @app.get("/api/briefing", dependencies=[Depends(require_token)])
+    async def api_briefing(max_actions: int = 12) -> dict[str, Any]:
+        briefing = briefing_service.build_briefing(max_actions=max(1, min(max_actions, 30)))
+        return briefing.model_dump()
+
+    @app.post("/api/identity/clipboard/copy", dependencies=[Depends(require_token)])
+    async def api_identity_clipboard_copy(body: IdentityClipboardCopyRequest) -> dict[str, Any]:
+        try:
+            secret_val, label = identity_service.resolve_profile_field_for_clipboard(
+                body.field,
+                broker_id=body.broker_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        loaded = False
+        effective_ttl = body.ttl_seconds
+        warning: Optional[str] = None
+        try:
+            effective_ttl = ephemeral_clip.copy_ephemeral(secret_val, ttl_seconds=body.ttl_seconds)
+            loaded = True
+        except ClipboardError as exc:
+            warning = str(exc)
+
+        broker.audit_log.log_event(
+            "identity.optout_clipboard_copied",
+            details={
+                "field": body.field,
+                "broker_id": body.broker_id,
+                "clipboard_loaded": loaded,
+                "clipboard_ttl_seconds": effective_ttl if loaded else 0,
+                "via": "dashboard",
+            },
+        )
+        payload: dict[str, Any] = {
+            "field": body.field,
+            "copied_label": label,
+            "broker_id": body.broker_id,
+            "clipboard_loaded": loaded,
+            "clipboard_ttl_seconds": effective_ttl if loaded else 0,
+        }
+        if warning:
+            payload["clipboard_warning"] = warning
+        return broker.sanitize_for_llm(payload, context="dashboard.identity_clipboard")
+
+    def _copy_credential_slot_local(
+        handle: str,
+        slot: Literal["pending_password", "current_password", "username"],
+        ttl_seconds: int,
+    ) -> tuple[bool, int, Optional[str]]:
+        entry = broker.vault.get_trusted_entry(handle)
+        if slot == "pending_password":
+            val = entry.pending_password or ""
+            if not val:
+                raise HTTPException(status_code=400, detail=f"No pending_password staged for {handle}.")
+        elif slot == "current_password":
+            val = entry.current_password
+        else:
+            val = entry.username
+        try:
+            eff = ephemeral_clip.copy_ephemeral(val, ttl_seconds=ttl_seconds)
+            return True, eff, None
+        except ClipboardError as exc:
+            return False, ttl_seconds, str(exc)
+
+    @app.post("/api/credentials/{handle}/assisted/start", dependencies=[Depends(require_token)])
+    async def api_assisted_start(
+        handle: str,
+        body: Optional[AssistedStartRequest] = None,
+    ) -> dict[str, Any]:
+        req = body or AssistedStartRequest()
+        try:
+            view = broker.get_credential_view(handle)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=f"Credential handle not found: {handle}") from exc
+        if handle in active_rotations:
+            raise HTTPException(status_code=409, detail=f"Rotation already in progress for {handle}.")
+
+        target_url = view.change_password_url or view.login_url
+        try:
+            broker.assert_url_allowed(handle, target_url)
+        except DomainPinningError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        policy = PasswordPolicy(length=req.length, include_symbols=req.include_symbols)
+        if handle not in assisted_sessions:
+            broker.prepare_rotation(handle, policy, verify_hibp=req.verify_hibp)
+        else:
+            broker.regenerate_candidate(
+                handle, policy, reason="dashboard_assisted_restart", verify_hibp=req.verify_hibp
+            )
+
+        assisted_sessions[handle] = {
+            "policy": policy,
+            "verify_hibp": req.verify_hibp,
+            "ttl_seconds": req.clipboard_ttl_seconds,
+            "target_url": target_url,
+        }
+
+        loaded = False
+        eff_ttl = req.clipboard_ttl_seconds
+        warning: Optional[str] = None
+        if req.copy_to_clipboard:
+            loaded, eff_ttl, warning = _copy_credential_slot_local(
+                handle, "pending_password", req.clipboard_ttl_seconds
+            )
+
+        broker.audit_log.log_event(
+            "rotation.assisted_started",
+            handle=handle,
+            details={
+                "via": "dashboard",
+                "clipboard_loaded": loaded,
+                "clipboard_ttl_seconds": eff_ttl if loaded else 0,
+            },
+        )
+        out: dict[str, Any] = {
+            "handle": handle,
+            "site_name": view.site_name,
+            "username_masked": view.username_masked,
+            "target_url": target_url,
+            "clipboard_loaded": loaded,
+            "clipboard_ttl_seconds": eff_ttl if loaded else 0,
+        }
+        if warning:
+            out["clipboard_warning"] = warning
+        return broker.sanitize_for_llm(out, context="dashboard.assisted_start")
+
+    @app.post("/api/credentials/{handle}/assisted/copy", dependencies=[Depends(require_token)])
+    async def api_assisted_copy(handle: str, body: AssistedCopyRequest) -> dict[str, Any]:
+        sess = assisted_sessions.get(handle)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"No active assisted rotation for {handle}.")
+        slot: Literal["pending_password", "current_password", "username"] = body.slot
+        regenerated = False
+        if body.regenerate:
+            broker.regenerate_candidate(
+                handle,
+                sess["policy"],
+                reason="dashboard_assisted_regenerate",
+                verify_hibp=sess["verify_hibp"],
+            )
+            slot = "pending_password"
+            regenerated = True
+
+        loaded, eff_ttl, warning = _copy_credential_slot_local(
+            handle, slot, body.clipboard_ttl_seconds
+        )
+        broker.audit_log.log_event(
+            "rotation.assisted_clipboard_copied",
+            handle=handle,
+            details={
+                "via": "dashboard",
+                "slot": slot,
+                "regenerated": regenerated,
+                "clipboard_loaded": loaded,
+                "clipboard_ttl_seconds": eff_ttl if loaded else 0,
+            },
+        )
+        out: dict[str, Any] = {
+            "handle": handle,
+            "slot": slot,
+            "regenerated": regenerated,
+            "clipboard_loaded": loaded,
+            "clipboard_ttl_seconds": eff_ttl if loaded else 0,
+        }
+        if warning:
+            out["clipboard_warning"] = warning
+        return broker.sanitize_for_llm(out, context="dashboard.assisted_copy")
+
+    @app.post("/api/credentials/{handle}/assisted/finish", dependencies=[Depends(require_token)])
+    async def api_assisted_finish(handle: str, body: AssistedFinishRequest) -> dict[str, Any]:
+        sess = assisted_sessions.pop(handle, None)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"No active assisted rotation for {handle}.")
+        ephemeral_clip.clear_if_matching()
+        if body.success:
+            committed = broker.commit_rotation(handle)
+            PasswordHygieneAuditor().audit_vault(broker.vault)
+            views_after = broker.list_credentials()
+            return broker.sanitize_for_llm(
+                {
+                    "status": "rotated",
+                    "handle": handle,
+                    "health_score_after": compute_vault_health_score(views_after),
+                    "credential": committed.model_dump(),
+                },
+                context="dashboard.assisted_finish",
+            )
+        broker.abort_rotation(handle, reason="dashboard_assisted_aborted")
+        return broker.sanitize_for_llm(
+            {"status": "aborted", "handle": handle},
+            context="dashboard.assisted_finish",
+        )
 
     return app
 

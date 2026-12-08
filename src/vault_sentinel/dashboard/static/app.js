@@ -17,10 +17,12 @@
   const state = {
     status: null,
     identity: null,
+    briefing: null,
     credentials: [],
     auditEntries: [],
     hitlItems: [],
     activeRotations: [],
+    activeView: 'all',
     credFilter: 'all',
     credSearch: '',
     credSort: 'risk',
@@ -28,6 +30,7 @@
     auditSearch: '',
     busyHandles: new Set(),
     pendingDeleteHandle: null,
+    assistedHandle: null,
     fastPollTimer: null,
   };
 
@@ -320,6 +323,7 @@
           <div class="row-actions">
             <button type="button" class="btn btn-secondary btn-sm" data-cred-action="dry-run" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Dry-Run</button>
             <button type="button" class="btn btn-primary btn-sm" data-cred-action="rotate" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>${isBusy ? 'Rotating…' : 'Rotate'}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-cred-action="assisted" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Assisted</button>
             <button type="button" class="btn btn-ghost btn-sm" data-cred-action="edit" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Edit</button>
             <button type="button" class="btn btn-ghost btn-sm" data-cred-action="delete" data-handle="${escapeHtml(c.handle)}" ${disabledAttr}>Delete</button>
           </div>
@@ -474,19 +478,180 @@
           <td><span class="badge ${tierCls}">${escapeHtml(String(b.risk_tier || '').toUpperCase())}</span></td>
           <td class="sub">${escapeHtml(b.verification_method || '')}</td>
           <td><select class="input-control" data-broker-status="${escapeHtml(b.broker_id)}">${opts}</select></td>
-          <td class="col-actions"><a class="btn btn-secondary btn-sm" href="${escapeHtml(b.opt_out_url)}" target="_blank" rel="noopener noreferrer">Opt-Out</a></td>
+          <td class="col-actions">
+            <div class="row-actions">
+              <a class="btn btn-secondary btn-sm" href="${escapeHtml(b.opt_out_url)}" target="_blank" rel="noopener noreferrer">Opt-Out</a>
+              <button type="button" class="btn btn-ghost btn-sm" data-id-copy="ccpa_letter" data-broker-id="${escapeHtml(b.broker_id)}">Copy CCPA</button>
+            </div>
+          </td>
         </tr>`;
       }).join('');
     }
   }
 
+  function applyView(view) {
+    state.activeView = view || 'all';
+    const tabs = el('view-tabs');
+    if (tabs) {
+      tabs.querySelectorAll('button[data-view]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-view') === state.activeView);
+      });
+    }
+    document.querySelectorAll('section[data-view-panel]').forEach((sec) => {
+      const panelName = sec.getAttribute('data-view-panel');
+      const shouldHide = state.activeView !== 'all' && panelName !== state.activeView;
+      sec.classList.toggle('hidden', shouldHide);
+    });
+  }
+
+  function renderBriefing() {
+    const b = state.briefing;
+    if (!b) return;
+    const scoreBadge = el('combined-score-badge');
+    if (scoreBadge) {
+      const s = Number(b.combined_score ?? 0);
+      scoreBadge.textContent = `Combined Score: ${s}/100`;
+      scoreBadge.className = s >= 80 ? 'badge ok' : (s >= 55 ? 'badge warn' : 'badge danger');
+    }
+    const summaryEl = el('briefing-summary');
+    if (summaryEl) {
+      const auditTxt = b.audit_chain_valid ? 'Audit Verified' : 'Audit TAMPERED';
+      summaryEl.textContent =
+        `Vault Health ${b.vault_health_score}/100 · Identity Shield ${b.identity_score}/100 · ${auditTxt} · ${(b.top_actions || []).length} prioritized action(s)`;
+    }
+    const listEl = el('briefing-actions-list');
+    if (!listEl) return;
+    const actions = (b.top_actions || []).slice(0, 6);
+    if (!actions.length) {
+      listEl.innerHTML = '<div class="sub">All clear — no urgent credential rotations or identity actions pending.</div>';
+      return;
+    }
+    listEl.innerHTML = actions.map((act) => {
+      const sevCls = act.severity === 'critical' || act.severity === 'high' ? 'danger' : 'warn';
+      const domLabel = act.domain === 'credential' ? 'CREDENTIAL' : 'IDENTITY';
+      let controls = '';
+      if (act.domain === 'credential' && act.handle) {
+        controls = `
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-briefing-assisted="${escapeHtml(act.handle)}">Assisted</button>
+            <button type="button" class="btn btn-primary btn-sm" data-briefing-rotate="${escapeHtml(act.handle)}">Rotate</button>
+          </div>`;
+      } else {
+        const parts = [];
+        if (act.broker_id) {
+          parts.push(`<button type="button" class="btn btn-ghost btn-sm" data-id-copy="full_name" data-broker-id="${escapeHtml(act.broker_id)}">Copy Name</button>`);
+        }
+        if (act.portal_url) {
+          parts.push(`<a class="btn btn-secondary btn-sm" href="${escapeHtml(act.portal_url)}" target="_blank" rel="noopener noreferrer">Open Portal</a>`);
+        }
+        controls = `<div class="row-actions">${parts.join('')}</div>`;
+      }
+      return `<div class="activity-row">
+        <div>
+          <span class="badge ${sevCls}">${escapeHtml(String(act.severity || '').toUpperCase())} ${escapeHtml(act.priority_score)}</span>
+          <span class="badge neutral">${domLabel}</span>
+          <strong>${escapeHtml(act.title)}</strong>
+          <div class="sub">${escapeHtml(act.reason)}</div>
+        </div>
+        ${controls}
+      </div>`;
+    }).join('');
+  }
+
+  async function copyIdentityFieldLocal(field, brokerId) {
+    try {
+      const res = await api('/api/identity/clipboard/copy', {
+        method: 'POST',
+        body: JSON.stringify({
+          field,
+          broker_id: brokerId || null,
+        }),
+      });
+      if (res.clipboard_loaded) {
+        setToast(`Copied ${res.copied_label} to local OS clipboard (auto-clears in ${res.clipboard_ttl_seconds}s).`);
+      } else {
+        setToast(`Clipboard unavailable: ${res.clipboard_warning || 'no OS clipboard tool detected'}`, true);
+      }
+    } catch (err) {
+      setToast('Local copy error: ' + err.message, true);
+    }
+  }
+
+  async function startAssistedRotation(handle) {
+    try {
+      const res = await api(`/api/credentials/${encodeURIComponent(handle)}/assisted/start`, {
+        method: 'POST',
+        body: JSON.stringify({ copy_to_clipboard: true }),
+      });
+      state.assistedHandle = handle;
+      el('assisted-modal-title').textContent = `Assisted Rotation — ${res.site_name}`;
+      el('assisted-meta').textContent =
+        `Handle ${res.handle} (${res.username_masked}). Sign in and change the password in your real browser, then commit below.`;
+      el('assisted-target-url').textContent = res.target_url || '';
+      const openLink = el('assisted-open-link');
+      if (openLink) openLink.setAttribute('href', res.target_url || '#');
+      el('assisted-status').textContent = res.clipboard_loaded
+        ? `Staged strong new password & copied to local OS clipboard (auto-clears in ${res.clipboard_ttl_seconds}s).`
+        : `Staged strong new password locally (${res.clipboard_warning || 'clipboard unavailable'}).`;
+      el('assisted-modal').showModal();
+      await refreshAll();
+    } catch (err) {
+      setToast('Assisted rotation error: ' + err.message, true);
+    }
+  }
+
+  async function assistedCopySlot(slot, regenerate = false) {
+    const handle = state.assistedHandle;
+    if (!handle) return;
+    try {
+      const res = await api(`/api/credentials/${encodeURIComponent(handle)}/assisted/copy`, {
+        method: 'POST',
+        body: JSON.stringify({ slot, regenerate }),
+      });
+      const label = regenerate ? 'regenerated new password' : slot.replace('_', ' ');
+      const msg = res.clipboard_loaded
+        ? `Copied ${label} to local OS clipboard (auto-clears in ${res.clipboard_ttl_seconds}s).`
+        : `Clipboard unavailable: ${res.clipboard_warning || 'not supported'}`;
+      el('assisted-status').textContent = msg;
+      setToast(msg, !res.clipboard_loaded);
+    } catch (err) {
+      el('assisted-status').textContent = 'Copy error: ' + err.message;
+      setToast('Copy error: ' + err.message, true);
+    }
+  }
+
+  async function finishAssistedRotation(success) {
+    const handle = state.assistedHandle;
+    if (!handle) {
+      el('assisted-modal').close();
+      return;
+    }
+    try {
+      const res = await api(`/api/credentials/${encodeURIComponent(handle)}/assisted/finish`, {
+        method: 'POST',
+        body: JSON.stringify({ success }),
+      });
+      state.assistedHandle = null;
+      el('assisted-modal').close();
+      setToast(
+        success
+          ? `Committed new password for ${handle} (old password archived; clipboard cleared).`
+          : `Aborted assisted rotation for ${handle} (previous password preserved; clipboard cleared).`
+      );
+      await refreshAll();
+    } catch (err) {
+      setToast('Finish error: ' + err.message, true);
+    }
+  }
+
   async function refreshAll() {
-    const [status, credentials, hitl, audit, identity] = await Promise.all([
+    const [status, credentials, hitl, audit, identity, briefing] = await Promise.all([
       api('/api/status'),
       api('/api/credentials'),
       api('/api/hitl'),
       api('/api/audit?limit=100'),
       api('/api/identity/status'),
+      api('/api/briefing'),
     ]);
     state.status = status;
     state.credentials = credentials;
@@ -494,8 +659,10 @@
     state.activeRotations = status.active_rotations || [];
     state.auditEntries = audit.entries || [];
     state.identity = identity;
+    state.briefing = briefing;
 
     renderStatus();
+    renderBriefing();
     renderActiveRotations();
     renderHitl();
     renderCredentials();
@@ -864,6 +1031,7 @@
       if (!handle) return;
       if (action === 'dry-run') rotateCred(handle, true);
       else if (action === 'rotate') rotateCred(handle, false);
+      else if (action === 'assisted') startAssistedRotation(handle);
       else if (action === 'edit') openEditModal(handle);
       else if (action === 'delete') openDeleteModal(handle);
     });
@@ -1027,7 +1195,97 @@
           setToast('Broker update error: ' + err.message, true);
         }
       });
+      brokerRows.addEventListener('click', (ev) => {
+        const copyBtn = ev.target.closest('button[data-id-copy]');
+        if (!copyBtn) return;
+        copyIdentityFieldLocal(
+          copyBtn.getAttribute('data-id-copy'),
+          copyBtn.getAttribute('data-broker-id')
+        );
+      });
     }
+
+    const viewTabs = el('view-tabs');
+    if (viewTabs) {
+      viewTabs.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('button[data-view]');
+        if (!btn) return;
+        applyView(btn.getAttribute('data-view') || 'all');
+      });
+    }
+
+    const briefingList = el('briefing-actions-list');
+    if (briefingList) {
+      briefingList.addEventListener('click', (ev) => {
+        const rotBtn = ev.target.closest('button[data-briefing-rotate]');
+        if (rotBtn) {
+          const h = rotBtn.getAttribute('data-briefing-rotate');
+          if (h) rotateCred(h, false);
+          return;
+        }
+        const astBtn = ev.target.closest('button[data-briefing-assisted]');
+        if (astBtn) {
+          const h = astBtn.getAttribute('data-briefing-assisted');
+          if (h) startAssistedRotation(h);
+          return;
+        }
+        const copyBtn = ev.target.closest('button[data-id-copy]');
+        if (copyBtn) {
+          copyIdentityFieldLocal(
+            copyBtn.getAttribute('data-id-copy'),
+            copyBtn.getAttribute('data-broker-id')
+          );
+        }
+      });
+    }
+
+    const idClipBar = el('identity-clipboard-bar');
+    if (idClipBar) {
+      idClipBar.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('button[data-id-copy]');
+        if (!btn) return;
+        copyIdentityFieldLocal(btn.getAttribute('data-id-copy'), null);
+      });
+    }
+
+    const astCopyNew = el('assisted-copy-new');
+    if (astCopyNew) astCopyNew.addEventListener('click', () => assistedCopySlot('pending_password', false));
+    const astCopyOld = el('assisted-copy-old');
+    if (astCopyOld) astCopyOld.addEventListener('click', () => assistedCopySlot('current_password', false));
+    const astCopyUser = el('assisted-copy-user');
+    if (astCopyUser) astCopyUser.addEventListener('click', () => assistedCopySlot('username', false));
+    const astRegen = el('assisted-regen-btn');
+    if (astRegen) astRegen.addEventListener('click', () => assistedCopySlot('pending_password', true));
+    const astCommit = el('assisted-commit-btn');
+    if (astCommit) astCommit.addEventListener('click', () => finishAssistedRotation(true));
+    const astAbort = el('assisted-abort-btn');
+    if (astAbort) astAbort.addEventListener('click', () => finishAssistedRotation(false));
+    const astClose = el('assisted-modal-close');
+    if (astClose) astClose.addEventListener('click', () => finishAssistedRotation(false));
+
+    document.addEventListener('keydown', (ev) => {
+      const target = ev.target;
+      const tag = target && target.tagName ? target.tagName.toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (target && target.isContentEditable)) {
+        return;
+      }
+      if (document.querySelector('dialog[open]')) {
+        return;
+      }
+      if (ev.key === '/' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        if (state.activeView !== 'all' && state.activeView !== 'credentials') {
+          applyView('credentials');
+        }
+        const searchEl = el('cred-search');
+        if (searchEl) searchEl.focus();
+      } else if (ev.key === 'r' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        refreshAll()
+          .then(() => setToast('Refreshed security posture.'))
+          .catch((err) => setToast('Refresh error: ' + err.message, true));
+      }
+    });
 
     window.setInterval(() => {
       if (document.visibilityState === 'visible') {

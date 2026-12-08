@@ -89,6 +89,27 @@ class SentinelDaemon:
             alerts_processed = len(email_alerts)
             findings.extend(match_alerts_to_vault(email_alerts, self.broker.vault))
 
+        identity_exposures_found = 0
+        identity_rechecks_due = 0
+        try:
+            from .identity import IdentityShieldService
+
+            id_report = IdentityShieldService(self.broker).scan_identity(alerts_dir=self.alerts_dir)
+            identity_exposures_found = int(id_report.new_exposures)
+            identity_rechecks_due = int(id_report.recheck_due_brokers)
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            safe_msg = self.broker.sanitize_for_llm(
+                f"Identity Shield scan warning ({type(exc).__name__}: {exc})",
+                context="daemon.identity_warning",
+            )
+            warnings.append(str(safe_msg))
+            self.broker.audit_log.log_event(
+                "daemon.scan_warning",
+                details={"source": "identity", "warning": str(safe_msg)},
+            )
+
         views = self.broker.list_credentials()
         compromised_count = sum(1 for v in views if v.compromised)
         hygiene_flagged_count = sum(1 for v in views if v.hygiene_issues)
@@ -117,6 +138,8 @@ class SentinelDaemon:
                 "alerts_processed": report.alerts_processed,
                 "findings_count": len(report.findings),
                 "warnings_count": len(report.warnings),
+                "identity_new_exposures": identity_exposures_found,
+                "identity_rechecks_due": identity_rechecks_due,
             },
         )
         if report.findings and self.on_findings is not None:

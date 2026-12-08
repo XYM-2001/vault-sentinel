@@ -17,10 +17,16 @@ import secrets
 import shutil
 import sys
 from typing import Any, Callable, Literal, Optional, TextIO
+from urllib.parse import urlparse
 import webbrowser
 
 from . import __version__
-from .agent import verify_relogin_detailed
+from .agent import (
+    detect_change_password_url,
+    persist_learned_change_url,
+    verify_relogin_detailed,
+)
+from .briefing import SecurityBriefingService
 from .broker import DomainPinningError, SecretBroker
 from .browser.blind_browser import BlindBrowserSession
 from .clipboard import (
@@ -64,8 +70,14 @@ Security Boundary:
   To configure or update their encrypted Identity Profile, direct them to run `vault-sentinel identity setup`
   in their local terminal (or use the loopback dashboard).
 
+Recommended First Step (Unified Posture):
+- Call `sentinel_briefing` for a single executive snapshot combining Vault Health Score, Identity
+  Protection Score, audit-chain status, quick wins, and a deduplicated top-priority action queue.
+
 Recommended Credential Rotation Workflow:
-1. Triage: Call `vault_scan` (optional) and `vault_plan` or `vault_list` to find at-risk handles.
+1. Triage: Call `sentinel_briefing`, `vault_scan` (optional), and `vault_plan` or `vault_list` to find at-risk handles.
+   Use `vault_edit_metadata` to safely save a known `change_password_url` or add a user-approved sibling auth domain
+   (`add_allowed_domain`) without ever touching secrets.
 2. Start rotation: Call `rotation_start(handle=...)` to stage a CSPRNG `pending_password` inside
    the encrypted vault and open the pinned login page in Playwright.
 3. Drive the form blindly:
@@ -73,7 +85,8 @@ Recommended Credential Rotation Workflow:
      {"username", "current_password", "pending_password"} to inject secrets directly inside Playwright.
    - Use `browser_click`, `browser_navigate`, `browser_dismiss_overlays`,
      `browser_probe_well_known`, `browser_press_key`, `browser_scroll`, `browser_wait`, and
-     `browser_inspect` to navigate through login and change-password flows.
+     `browser_inspect` to navigate through login and change-password flows (supports open Shadow DOM
+     components and pinned same-domain iframes).
    - If the site rejects the generated password due to length or character restrictions, call
      `rotation_regenerate_candidate` with the adapted constraints and retry.
 4. Human-in-the-Loop (2FA / MFA / CAPTCHA) & Assisted Fallback:
@@ -81,8 +94,8 @@ Recommended Credential Rotation Workflow:
      complete verification directly in the open browser window (never ask the user to paste OTP
      codes into chat and never attempt to bypass CAPTCHAs). Once the user confirms, call
      `browser_inspect` and continue.
-   - If a site rejects Playwright's automated browser (e.g., strict Cloudflare Turnstile,
-     hardware passkeys, banking/SSO gates, or unpinned sibling domains), abort the Playwright
+   - If `recommended_fallback` is `"assisted"` or a site rejects Playwright's automated browser
+     (e.g., strict Cloudflare Turnstile, hardware passkeys, banking/SSO gates), abort the Playwright
      session cleanly with `rotation_finish(session_id, success=false)` and call
      `rotation_assisted_start(handle=...)`. This stages a strong `pending_password`, copies it
      directly to the user's local OS clipboard (with auto-clear), and opens the site in their
@@ -92,10 +105,11 @@ Recommended Credential Rotation Workflow:
 5. Finish safely:
    - Call `rotation_finish(session_id, success=true, summary=...)` once the site confirms the
      password change. For Playwright sessions, Vault Sentinel verifies re-login in a fresh
-     browser context before committing the new password and archiving the old password. If
-     fresh-context re-login hits a CAPTCHA/MFA gate (`status="relogin_hitl_blocked"`), the
-     session stays open — confirm with the user that the site showed password change success,
-     then re-call `rotation_finish(session_id, success=true, verify_relogin=false)`.
+     browser context before committing the new password, archiving the old password, and
+     automatically remembering any newly discovered `change_password_url`. If fresh-context
+     re-login hits a CAPTCHA/MFA gate (`status="relogin_hitl_blocked"`), the session stays open —
+     confirm with the user that the site showed password change success, then re-call
+     `rotation_finish(session_id, success=true, verify_relogin=false)`.
    - If blocked or canceled, call `rotation_finish(session_id, success=false, summary=...)` to
      abort cleanly, clear the clipboard, and close the browser while keeping the old password intact.
 
@@ -145,6 +159,20 @@ def _tool_spec(
 
 MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool_spec(
+        "sentinel_briefing",
+        "Return a unified zero-knowledge Security Posture Briefing combining Vault Health Score, Identity Protection Score, audit-chain status, quick wins, and a deduplicated top-priority action queue across credentials and Identity Shield.",
+        {
+            "max_actions": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "description": "Maximum number of unified priority actions to return (defaults to 12).",
+            },
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
         "vault_list",
         "List blind credential metadata (opaque handles, masked usernames, pinned domains, compromise & hygiene flags) and overall Vault Health Score.",
         {
@@ -165,6 +193,27 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         required=["handle"],
         read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "vault_edit_metadata",
+        "Update non-secret metadata for an existing credential handle (site_name, login_url, change_password_url, add_allowed_domain, notes_redacted). Never reads, returns, or modifies passwords or usernames.",
+        {
+            "handle": {"type": "string", "description": "Opaque credential handle (e.g. cred_...)."},
+            "site_name": {"type": "string", "description": "Optional updated display name."},
+            "login_url": {"type": "string", "description": "Optional updated http(s) login URL."},
+            "change_password_url": {
+                "type": "string",
+                "description": "Optional updated http(s) change-password URL (pass empty string to clear).",
+            },
+            "add_allowed_domain": {
+                "type": "string",
+                "description": "Optional user-approved sibling auth/SSO hostname to append to allowed_domains (e.g. 'id.example.com').",
+            },
+            "notes_redacted": {"type": "string", "description": "Optional non-secret note."},
+        },
+        required=["handle"],
+        read_only=False,
         idempotent=True,
     ),
     _tool_spec(
@@ -677,6 +726,7 @@ class ActiveRotationSession:
     regeneration_count: int = 0
     steps: int = 0
     clipboard_ttl_seconds: int = DEFAULT_CLIPBOARD_TTL_SECONDS
+    learned_change_url: Optional[str] = None
     started_at: str = field(default_factory=utc_now_iso)
 
 
@@ -702,6 +752,7 @@ class VaultSentinelMCPServer:
         self.alerts_dir = pathlib.Path(alerts_dir) if alerts_dir else None
         self.hygiene = hygiene or PasswordHygieneAuditor()
         self.identity = IdentityShieldService(broker)
+        self.briefing = SecurityBriefingService(broker)
         self.clipboard = clipboard or EphemeralClipboard()
         self._system_browser_opener: Callable[[str], Any] = system_browser_opener or webbrowser.open_new_tab
         self._sessions: dict[str, ActiveRotationSession] = {}
@@ -721,6 +772,15 @@ class VaultSentinelMCPServer:
         if session is None:
             raise ValueError(f"Unknown or closed rotation session_id '{sid}'.")
         return session
+
+    def _track_change_url(self, session: ActiveRotationSession, page: Any) -> None:
+        try:
+            view = self.broker.get_credential_view(session.handle)
+        except Exception:
+            return
+        cand = detect_change_password_url(page, view.login_url)
+        if cand:
+            session.learned_change_url = cand
 
     @staticmethod
     def _require_browser(session: ActiveRotationSession) -> BlindBrowserSession:
@@ -803,6 +863,11 @@ class VaultSentinelMCPServer:
             return {"error": safe_msg, "error_type": type(exc).__name__}, True
 
     async def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "sentinel_briefing":
+            max_actions = max(1, min(int(args.get("max_actions", 12)), 30))
+            briefing = self.briefing.build_briefing(max_actions=max_actions)
+            return briefing.model_dump()
+
         if name == "vault_list":
             filt = str(args.get("filter") or "all").lower()
             all_views = self.broker.list_credentials()
@@ -835,6 +900,61 @@ class VaultSentinelMCPServer:
             return {
                 "credential": view.model_dump(),
                 "risk": risk.model_dump(),
+            }
+
+        if name == "vault_edit_metadata":
+            handle = str(args["handle"])
+            current_view = self.broker.get_credential_view(handle)
+            kwargs: dict[str, Any] = {}
+            if "site_name" in args and args["site_name"] is not None:
+                sn = str(args["site_name"]).strip()
+                if not sn:
+                    raise ValueError("site_name cannot be empty.")
+                kwargs["site_name"] = sn
+            if "login_url" in args and args["login_url"] is not None:
+                lu = str(args["login_url"]).strip()
+                parsed_lu = urlparse(lu)
+                if parsed_lu.scheme.lower() not in ("http", "https") or not parsed_lu.hostname:
+                    raise ValueError("login_url must be a valid http:// or https:// URL.")
+                kwargs["login_url"] = lu
+            if "change_password_url" in args:
+                raw_cp = args["change_password_url"]
+                cp = str(raw_cp).strip() if raw_cp is not None else ""
+                if cp:
+                    parsed_cp = urlparse(cp)
+                    if parsed_cp.scheme.lower() not in ("http", "https") or not parsed_cp.hostname:
+                        raise ValueError("change_password_url must be a valid http:// or https:// URL.")
+                    kwargs["change_password_url"] = cp
+                else:
+                    kwargs["change_password_url"] = None
+            if "add_allowed_domain" in args and args["add_allowed_domain"] is not None:
+                raw_dom = str(args["add_allowed_domain"]).strip()
+                if "://" in raw_dom:
+                    dom = (urlparse(raw_dom).hostname or "").lower().strip(".")
+                else:
+                    dom = raw_dom.lower().strip(".")
+                if not dom or "/" in dom or any(ch.isspace() for ch in dom):
+                    raise ValueError(f"Invalid hostname for add_allowed_domain: '{raw_dom}'.")
+                domains = list(current_view.allowed_domains)
+                if dom not in domains:
+                    domains.append(dom)
+                kwargs["allowed_domains"] = domains
+            if "notes_redacted" in args and args["notes_redacted"] is not None:
+                kwargs["notes_redacted"] = str(
+                    self.broker.sanitize_for_llm(str(args["notes_redacted"]), context="mcp.edit_notes")
+                )
+            if not kwargs:
+                raise ValueError("Provide at least one metadata field to update.")
+
+            updated_view = self.broker.vault.update_entry(handle, **kwargs)
+            self.broker.audit_log.log_event(
+                "vault.entry_updated",
+                handle=handle,
+                details={"fields": sorted(kwargs.keys()), "via": "mcp"},
+            )
+            return {
+                "updated_fields": sorted(kwargs.keys()),
+                "credential": updated_view.model_dump(),
             }
 
         if name == "vault_scan":
@@ -941,13 +1061,15 @@ class VaultSentinelMCPServer:
                 raise
 
             session_id = f"rot_{secrets.token_hex(6)}"
-            self._sessions[session_id] = ActiveRotationSession(
+            new_session = ActiveRotationSession(
                 session_id=session_id,
                 handle=handle,
                 browser=browser,
                 policy=policy,
                 verify_hibp=verify_hibp,
             )
+            self._track_change_url(new_session, initial_page)
+            self._sessions[session_id] = new_session
             self._handle_to_session[handle] = session_id
             self.broker.audit_log.log_event(
                 "mcp.rotation_started",
@@ -1080,6 +1202,7 @@ class VaultSentinelMCPServer:
             # Re-verify domain pinning even after manual user interactions (e.g. post-MFA redirects).
             self.broker.assert_url_allowed(session.handle, browser.page.url)
             page = await browser.inspect_page(handle=session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_navigate":
@@ -1087,6 +1210,7 @@ class VaultSentinelMCPServer:
             browser = self._require_browser(session)
             session.steps += 1
             page = await browser.navigate(str(args["url"]), session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_fill_secret":
@@ -1105,6 +1229,7 @@ class VaultSentinelMCPServer:
             browser = self._require_browser(session)
             session.steps += 1
             page = await browser.click(str(args["selector"]), handle=session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_dismiss_overlays":
@@ -1112,6 +1237,7 @@ class VaultSentinelMCPServer:
             browser = self._require_browser(session)
             session.steps += 1
             page = await browser.dismiss_overlays(handle=session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_probe_well_known":
@@ -1119,6 +1245,7 @@ class VaultSentinelMCPServer:
             browser = self._require_browser(session)
             session.steps += 1
             page = await browser.probe_well_known_change_password(session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_press_key":
@@ -1126,6 +1253,7 @@ class VaultSentinelMCPServer:
             browser = self._require_browser(session)
             session.steps += 1
             page = await browser.press_key(str(args["key"]), handle=session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_scroll":
@@ -1136,6 +1264,7 @@ class VaultSentinelMCPServer:
             )
             session.steps += 1
             page = await browser.scroll(direction, handle=session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "browser_wait":
@@ -1143,6 +1272,7 @@ class VaultSentinelMCPServer:
             browser = self._require_browser(session)
             timeout_ms = int(args.get("timeout_ms", 2000))
             page = await browser.wait_for_change(timeout_ms, handle=session.handle)
+            self._track_change_url(session, page)
             return {"session_id": session.session_id, "handle": session.handle, "page": page}
 
         if name == "rotation_regenerate_candidate":
@@ -1251,9 +1381,14 @@ class VaultSentinelMCPServer:
                         relogin_verified = True
 
                     committed_view = self.broker.commit_rotation(handle)
+                    learned_url = persist_learned_change_url(
+                        self.broker, handle, session.learned_change_url
+                    )
+                    if learned_url:
+                        committed_view = self.broker.get_credential_view(handle)
                     self.hygiene.audit_vault(self.broker.vault)
                     views_after = self.broker.list_credentials()
-                    return {
+                    finish_payload: dict[str, Any] = {
                         "session_id": session.session_id,
                         "mode": session.mode,
                         "handle": handle,
@@ -1264,6 +1399,9 @@ class VaultSentinelMCPServer:
                         "credential": committed_view.model_dump(),
                         "message": summary or "Password rotated and verified.",
                     }
+                    if learned_url:
+                        finish_payload["learned_change_password_url"] = learned_url
+                    return finish_payload
 
                 self.broker.abort_rotation(handle, reason="mcp_agent_aborted")
                 return {

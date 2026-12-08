@@ -26,9 +26,35 @@ _INSPECT_JS = """
     if (window.CSS && CSS.escape) return CSS.escape(val);
     return String(val).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
   };
-  const isUnique = (selector) => {
+  const collectRoots = (root, depth, out) => {
+    out.push(root);
+    if (depth >= 4) return;
+    const all = root.querySelectorAll('*');
+    for (const node of all) {
+      if (node.shadowRoot) {
+        collectRoots(node.shadowRoot, depth + 1, out);
+      }
+    }
+  };
+  const allRoots = [];
+  collectRoots(document, 0, allRoots);
+  const shadowDomDetected = allRoots.length > 1;
+
+  const queryAllDeep = (selector) => {
+    const results = [];
+    for (const r of allRoots) {
+      try {
+        for (const el of r.querySelectorAll(selector)) {
+          results.push(el);
+        }
+      } catch (e) {}
+    }
+    return results;
+  };
+
+  const isUniqueInRoot = (root, selector) => {
     try {
-      return document.querySelectorAll(selector).length === 1;
+      return root.querySelectorAll(selector).length === 1;
     } catch (e) {
       return false;
     }
@@ -42,31 +68,31 @@ _INSPECT_JS = """
     }
     return el.getClientRects().length > 0;
   };
-  const buildSelector = (el) => {
+  const buildLocalSelector = (el, root) => {
     if (el.id) {
       const idSel = '#' + cssEscape(el.id);
-      if (isUnique(idSel)) return idSel;
+      if (isUniqueInRoot(root, idSel)) return idSel;
     }
     const testId = el.getAttribute('data-testid');
     if (testId) {
       const tidSel = `[data-testid="${testId.replace(/"/g, '\\\\"')}"]`;
-      if (isUnique(tidSel)) return tidSel;
+      if (isUniqueInRoot(root, tidSel)) return tidSel;
     }
     const tag = el.tagName.toLowerCase();
     const name = el.getAttribute('name');
     if (name) {
       const nameSel = `${tag}[name="${name.replace(/"/g, '\\\\"')}"]`;
-      if (isUnique(nameSel)) return nameSel;
+      if (isUniqueInRoot(root, nameSel)) return nameSel;
     }
     const type = el.getAttribute('type');
     if (type) {
       const typeSel = `${tag}[type="${type.replace(/"/g, '\\\\"')}"]`;
-      if (isUnique(typeSel)) return typeSel;
+      if (isUniqueInRoot(root, typeSel)) return typeSel;
     }
     const parts = [];
     let cur = el;
     for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
-      if (cur.id && isUnique('#' + cssEscape(cur.id))) {
+      if (cur.id && isUniqueInRoot(root, '#' + cssEscape(cur.id))) {
         parts.unshift('#' + cssEscape(cur.id));
         break;
       }
@@ -79,14 +105,31 @@ _INSPECT_JS = """
       }
       parts.unshift(`${cTag}:nth-of-type(${nth})`);
       const candidate = parts.join(' > ');
-      if (isUnique(candidate)) return candidate;
+      if (isUniqueInRoot(root, candidate)) return candidate;
       cur = cur.parentElement;
     }
     return parts.join(' > ');
   };
+  const buildSelector = (el) => {
+    const chain = [];
+    let curEl = el;
+    for (let hop = 0; curEl && hop < 5; hop++) {
+      const root = curEl.getRootNode ? curEl.getRootNode() : document;
+      const scope = root && root.querySelectorAll ? root : document;
+      chain.unshift(buildLocalSelector(curEl, scope));
+      if (root && root !== document && root.host) {
+        curEl = root.host;
+      } else {
+        break;
+      }
+    }
+    return chain.join(' >> ');
+  };
   const labelFor = (el) => {
+    const root = el.getRootNode ? el.getRootNode() : document;
+    const scope = root && root.querySelector ? root : document;
     if (el.id) {
-      const lbl = document.querySelector(`label[for="${cssEscape(el.id)}"]`);
+      const lbl = scope.querySelector(`label[for="${cssEscape(el.id)}"]`);
       if (lbl) return clean(lbl.innerText);
     }
     const parentLabel = el.closest('label');
@@ -94,10 +137,11 @@ _INSPECT_JS = """
     return clean(el.getAttribute('aria-label') || '');
   };
   const describedByText = (el) => {
+    const root = el.getRootNode ? el.getRootNode() : document;
     const ids = (el.getAttribute('aria-describedby') || '').split(/\\s+/).filter(Boolean);
     const chunks = [];
     for (const id of ids) {
-      const node = document.getElementById(id);
+      const node = (root && root.getElementById ? root.getElementById(id) : null) || document.getElementById(id);
       if (node && isVisible(node)) chunks.push(clean(node.innerText));
     }
     return chunks.join(' ').slice(0, 140);
@@ -108,7 +152,7 @@ _INSPECT_JS = """
     return Number.isFinite(n) && n > 0 ? n : null;
   };
 
-  const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
+  const inputs = queryAllDeep('input, textarea, select')
     .filter(isVisible)
     .map((el) => {
       const type = (el.getAttribute('type') || el.tagName).toLowerCase();
@@ -130,10 +174,10 @@ _INSPECT_JS = """
       };
     });
 
-  const controlEls = Array.from(
-    document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]')
-  ).filter(isVisible).slice(0, 25);
-  const linkEls = Array.from(document.querySelectorAll('a[href]'))
+  const controlEls = queryAllDeep('button, input[type="submit"], input[type="button"], [role="button"]')
+    .filter(isVisible)
+    .slice(0, 25);
+  const linkEls = queryAllDeep('a[href]')
     .filter(isVisible)
     .slice(0, 25);
 
@@ -146,31 +190,26 @@ _INSPECT_JS = """
     disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
   }));
 
-  const notices = Array.from(
-    document.querySelectorAll('h1, h2, h3, [role="alert"], .alert, .error, .success, .status, .notice, p')
-  ).filter(isVisible)
+  const notices = queryAllDeep('h1, h2, h3, [role="alert"], .alert, .error, .success, .status, .notice, p')
+    .filter(isVisible)
     .map((el) => clean(el.innerText))
     .filter((t) => t.length > 0)
     .slice(0, 20)
     .map((t) => t.slice(0, 180));
 
-  const hints = Array.from(
-    document.querySelectorAll('form li, small, .hint, .help-text, .requirements, .password-rules, [role="status"]')
-  ).filter(isVisible)
+  const hints = queryAllDeep('form li, small, .hint, .help-text, .requirements, .password-rules, [role="status"]')
+    .filter(isVisible)
     .map((el) => clean(el.innerText))
     .filter((t) => t.length > 0)
     .slice(0, 12)
     .map((t) => t.slice(0, 140));
 
-  const overlayDetected = Array.from(
-    document.querySelectorAll('[role="dialog"], .cookie-banner, .consent-banner, [id*="cookie"], [class*="cookie"], [class*="consent"]')
-  ).some(isVisible);
+  const overlayDetected = queryAllDeep('[role="dialog"], .cookie-banner, .consent-banner, [id*="cookie"], [class*="cookie"], [class*="consent"]')
+    .some(isVisible);
 
-  const captchaDetected = Boolean(
-    document.querySelector(
-      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="turnstile" i], iframe[title*="recaptcha" i], iframe[title*="hcaptcha" i], iframe[title*="challenge" i], iframe[title*="cloudflare" i], .g-recaptcha, .h-captcha, .cf-turnstile, [data-captcha], [data-sitekey], input[name="cf-turnstile-response"], input[name="g-recaptcha-response"], input[name="h-captcha-response"]'
-    )
-  );
+  const captchaDetected = queryAllDeep(
+    'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[title*="turnstile" i], iframe[title*="recaptcha" i], iframe[title*="hcaptcha" i], iframe[title*="challenge" i], iframe[title*="cloudflare" i], .g-recaptcha, .h-captcha, .cf-turnstile, [data-captcha], [data-sitekey], input[name="cf-turnstile-response"], input[name="g-recaptcha-response"], input[name="h-captcha-response"]'
+  ).length > 0;
 
   return {
     url: window.location.href,
@@ -181,6 +220,7 @@ _INSPECT_JS = """
     actions,
     overlay_detected: overlayDetected,
     captcha_detected: captchaDetected,
+    shadow_dom_detected: shadowDomDetected,
   };
 }
 """
@@ -396,6 +436,8 @@ class BlindBrowserSession:
 
         sanitized = self.broker.sanitize_for_llm(raw_summary, context="browser.inspect_page")
         sanitized["hitl_blocker"] = self.detect_hitl_blockers(sanitized)
+        if sanitized["hitl_blocker"] == "captcha_detected":
+            sanitized["recommended_fallback"] = "assisted"
         return sanitized
 
     async def navigate(

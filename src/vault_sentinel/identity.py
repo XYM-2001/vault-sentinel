@@ -47,6 +47,17 @@ from .models import (
 from .vault.exporters import _write_file_atomic_0600
 
 
+IdentityCopyField = Literal[
+    "full_name",
+    "phone_number",
+    "email_address",
+    "street_address",
+    "city_state_zip",
+    "ccpa_letter",
+    "gdpr_letter",
+]
+
+
 @dataclass(frozen=True)
 class DataBrokerEntry:
     broker_id: str

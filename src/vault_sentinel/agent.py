@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 from typing import Any, Callable, Literal, Optional
 
-from .broker import DomainPinningError, SecretBroker
+from .broker import DomainPinningError, SecretBroker, is_url_allowed
 from .browser.blind_browser import BlindBrowserSession, HitlHandler
 from .llm.base import LLMProvider
 from .models import PasswordPolicy, RotationProgressEvent, RotationResult
@@ -425,6 +425,72 @@ async def verify_relogin_with_pending(
     return result.status == "verified"
 
 
+def detect_change_password_url(
+    page_summary: Any,
+    login_url: str,
+) -> Optional[str]:
+    """Identify a discovered change-password page URL from a sanitized page summary."""
+    if not isinstance(page_summary, dict):
+        return None
+    url = str(page_summary.get("url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return None
+    if url.rstrip("/") == (login_url or "").strip().rstrip("/"):
+        return None
+    inputs = page_summary.get("inputs")
+    if not isinstance(inputs, list):
+        return None
+    pw_inputs = [
+        i
+        for i in inputs
+        if isinstance(i, dict) and i.get("type") == "password" and not i.get("disabled")
+    ]
+    if len(pw_inputs) >= 2:
+        return url
+    if len(pw_inputs) == 1:
+        inp = pw_inputs[0]
+        auto = str(inp.get("autocomplete") or "").lower()
+        meta = " ".join(
+            [
+                str(inp.get("name") or ""),
+                str(inp.get("id") or ""),
+                str(inp.get("label") or ""),
+                str(inp.get("placeholder") or ""),
+            ]
+        ).lower()
+        if "new-password" in auto or "new password" in meta or "new_password" in meta:
+            return url
+    return None
+
+
+def persist_learned_change_url(
+    broker: SecretBroker,
+    handle: str,
+    learned_url: Optional[str],
+) -> Optional[str]:
+    """Persist an auto-discovered change_password_url if unset and allowed by domain pinning."""
+    if not learned_url:
+        return None
+    clean_url = learned_url.strip()
+    view = broker.get_credential_view(handle)
+    if view.change_password_url:
+        return None
+    if clean_url.rstrip("/") == (view.login_url or "").strip().rstrip("/"):
+        return None
+    if not is_url_allowed(clean_url, view.allowed_domains, allow_localhost=broker.allow_localhost):
+        return None
+    try:
+        broker.vault.update_entry(handle, change_password_url=clean_url)
+    except (NotImplementedError, Exception):
+        return None
+    broker.audit_log.log_event(
+        "rotation.change_url_learned",
+        handle=handle,
+        details={"change_password_url": clean_url},
+    )
+    return clean_url
+
+
 class BlindRotationAgent:
     """Coordinates SecretBroker, BlindBrowserSession, and an LLMProvider."""
 
@@ -513,6 +579,7 @@ class BlindRotationAgent:
         regeneration_count = 0
         last_action_sig = ""
         repeat_count = 0
+        learned_change_url: Optional[str] = None
         try:
             async with BlindBrowserSession(
                 self.broker,
@@ -522,6 +589,9 @@ class BlindRotationAgent:
             ) as browser:
                 self._emit(on_progress, handle, "navigating", f"Opening {view.site_name} in blind browser", max_steps=max_steps)
                 initial_page = await browser.navigate(target_url, handle)
+                cand_url = detect_change_password_url(initial_page, view.login_url)
+                if cand_url:
+                    learned_change_url = cand_url
                 messages: list[dict[str, Any]] = [
                     {
                         "role": "user",
@@ -706,6 +776,11 @@ class BlindRotationAgent:
                             repeat_count = 0
 
                         safe_res = self.broker.sanitize_for_llm(res, context=f"tool:{tc.name}")
+                        if isinstance(safe_res, dict):
+                            page_payload = safe_res.get("page") if isinstance(safe_res.get("page"), dict) else safe_res
+                            cand_url = detect_change_password_url(page_payload, view.login_url)
+                            if cand_url:
+                                learned_change_url = cand_url
                         messages.append(
                             {
                                 "role": "tool",
@@ -751,6 +826,7 @@ class BlindRotationAgent:
                             verified_flag = False
                     if relogin_ok:
                         self.broker.commit_rotation(handle)
+                        persist_learned_change_url(self.broker, handle, learned_change_url)
                         self._emit(
                             on_progress,
                             handle,

@@ -94,7 +94,33 @@
       </article>
     </section>
 
-    <section class="panel" aria-labelledby="workbench-heading">
+    <nav class="view-bar" aria-label="Dashboard sections">
+      <div id="view-tabs" class="pill-group" role="tablist" aria-label="Switch dashboard view">
+        <button type="button" class="pill active" data-view="all">All</button>
+        <button type="button" class="pill" data-view="priorities">Priorities</button>
+        <button type="button" class="pill" data-view="credentials">Credentials</button>
+        <button type="button" class="pill" data-view="identity">Identity Shield</button>
+        <button type="button" class="pill" data-view="audit">Audit Log</button>
+      </div>
+      <div class="kbd-hint">
+        Shortcuts: <span class="kbd">/</span> search · <span class="kbd">r</span> refresh · <span class="kbd">Esc</span> close
+      </div>
+    </nav>
+
+    <section id="briefing-panel" class="panel" data-view-panel="priorities" aria-labelledby="briefing-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="briefing-heading">Unified Security Posture &amp; Top Priorities</h2>
+          <p id="briefing-summary" class="sub">Combining Vault Health, Identity Shield, and Audit integrity into ranked next steps.</p>
+        </div>
+        <div class="controls-right">
+          <span id="combined-score-badge" class="badge neutral">Combined Score: —/100</span>
+        </div>
+      </div>
+      <div id="briefing-actions-list" class="activity-list"></div>
+    </section>
+
+    <section id="credentials-panel" class="panel" data-view-panel="credentials" aria-labelledby="workbench-heading">
       <div class="panel-header">
         <div>
           <h2 id="workbench-heading">Credential Workbench (Blind Metadata Only)</h2>
@@ -150,7 +176,7 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="identity-heading">
+    <section id="identity-panel" class="panel" data-view-panel="identity" aria-labelledby="identity-heading">
       <div class="panel-header">
         <div>
           <h2 id="identity-heading">Identity Shield &amp; Anti-Spam Defense (Blind Masked View)</h2>
@@ -162,6 +188,14 @@
           <button id="identity-spam-btn" type="button" class="btn btn-secondary">Log Spam Call</button>
           <button id="identity-profile-btn" type="button" class="btn btn-primary">Identity Profile</button>
         </div>
+      </div>
+
+      <div id="identity-clipboard-bar" class="clipboard-bar">
+        <span class="sub">Local Auto-Clearing Clipboard (zero PII sent to browser):</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-id-copy="full_name">Copy Name</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-id-copy="phone_number">Copy Phone</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-id-copy="email_address">Copy Email</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-id-copy="street_address">Copy Address</button>
       </div>
 
       <div id="identity-exposures-wrap" class="activity-list"></div>
@@ -192,7 +226,7 @@
       </div>
     </section>
 
-    <section class="panel" aria-labelledby="audit-heading">
+    <section id="audit-panel" class="panel" data-view-panel="audit" aria-labelledby="audit-heading">
       <div class="panel-header">
         <div>
           <h2 id="audit-heading">Tamper-Evident Audit Log</h2>
@@ -445,6 +479,33 @@
         <button type="submit" id="spam-modal-submit" class="btn btn-primary">Log Incident</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="assisted-modal" class="modal" aria-labelledby="assisted-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="assisted-modal-title">Assisted System-Browser Rotation</h3>
+        <button type="button" id="assisted-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <p id="assisted-meta" class="sub">Zero-knowledge local clipboard rotation (plaintext passwords never enter this UI).</p>
+        <div class="assisted-url-box">
+          <code id="assisted-target-url">—</code>
+          <a id="assisted-open-link" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noopener noreferrer">Open Site</a>
+        </div>
+        <div class="assisted-grid">
+          <button type="button" id="assisted-copy-new" class="btn btn-primary">Copy New Password</button>
+          <button type="button" id="assisted-copy-old" class="btn btn-secondary">Copy Current Password</button>
+          <button type="button" id="assisted-copy-user" class="btn btn-secondary">Copy Username</button>
+          <button type="button" id="assisted-regen-btn" class="btn btn-ghost">Regenerate New PW</button>
+        </div>
+        <div id="assisted-status" class="sub">Ready.</div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="assisted-abort-btn" class="btn btn-danger">Abort (Keep Old)</button>
+        <button type="button" id="assisted-commit-btn" class="btn btn-primary">Commit &amp; Save</button>
+      </div>
+    </div>
   </dialog>
 
   <script src="/static/app.js"></script>

@@ -14,8 +14,10 @@ import click
 
 from .agent import BlindRotationAgent
 from .audit import TamperEvidentAuditLog
+from .briefing import SecurityBriefingService, run_environment_doctor
 from .broker import DomainPinningError, SecretBroker
 from .clipboard import ClipboardError, EphemeralClipboard
+from .config import default_config_path, load_config, reset_config, update_config
 from .crypto import DEFAULT_KDF, FAST_TEST_KDF, VaultAuthError
 from .daemon import SentinelDaemon, generate_systemd_unit
 from .dashboard.app import assert_loopback_host, create_dashboard_app, run_dashboard
@@ -59,11 +61,35 @@ def _default_dir() -> pathlib.Path:
 
 
 def _default_vault() -> str:
-    return os.environ.get("VAULT_SENTINEL_VAULT") or str(_default_dir() / "default.vault")
+    return (
+        os.environ.get("VAULT_SENTINEL_VAULT")
+        or load_config().vault
+        or str(_default_dir() / "default.vault")
+    )
 
 
 def _default_audit() -> str:
-    return os.environ.get("VAULT_SENTINEL_AUDIT_LOG") or str(_default_dir() / "audit.jsonl")
+    return (
+        os.environ.get("VAULT_SENTINEL_AUDIT_LOG")
+        or load_config().audit_log
+        or str(_default_dir() / "audit.jsonl")
+    )
+
+
+def _default_provider() -> str:
+    return load_config().provider or "hybrid"
+
+
+def _default_alerts_dir() -> Optional[str]:
+    return load_config().alerts_dir
+
+
+def _default_browser_channel() -> Optional[str]:
+    return load_config().browser_channel
+
+
+def _default_clipboard_ttl() -> int:
+    return load_config().clipboard_ttl or 45
 
 
 def _handle_cli_errors(fn: F) -> F:
@@ -129,6 +155,9 @@ def _resolve_passphrase(
         default_file_val = os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
         if default_file_val:
             return _read_passphrase_file(default_file_val)
+        cfg_file_val = load_config().passphrase_file
+        if cfg_file_val:
+            return _read_passphrase_file(cfg_file_val)
     return click.prompt(prompt_text, hide_input=True, confirmation_prompt=confirm)
 
 
@@ -716,7 +745,7 @@ def shred_cmd(file_path: str, audit_log: str, yes: bool) -> None:
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
 @click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
-@click.option("--alerts-dir", default=None, help="Directory of exported .eml / .mbox alerts.")
+@click.option("--alerts-dir", default=_default_alerts_dir, help="Directory of exported .eml / .mbox alerts.")
 @click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup.")
 @click.option("--json-out", is_flag=True, help="Output ScanReport JSON.")
 @_handle_cli_errors
@@ -804,7 +833,7 @@ def parse_alert(
 @click.option(
     "--provider",
     type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
-    default="hybrid",
+    default=_default_provider,
     show_default=True,
 )
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
@@ -813,7 +842,7 @@ def parse_alert(
 @click.option(
     "--browser-channel",
     type=click.Choice(["chromium", "chrome", "msedge"]),
-    default=None,
+    default=_default_browser_channel,
     help="Playwright browser channel (defaults to bundled Chromium or VAULT_SENTINEL_BROWSER_CHANNEL).",
 )
 @click.option("--dry-run", is_flag=True)
@@ -896,7 +925,7 @@ def rotate(
 @click.option("--verify-hibp", is_flag=True, help="Check generated candidate against HIBP k-anonymity.")
 @click.option(
     "--clipboard-ttl",
-    default=45,
+    default=_default_clipboard_ttl,
     show_default=True,
     type=click.IntRange(5, 300),
     help="Seconds before local clipboard auto-clears if unchanged.",
@@ -1096,7 +1125,7 @@ def plan_cmd(
 @click.option(
     "--provider",
     type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
-    default="hybrid",
+    default=_default_provider,
     show_default=True,
 )
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
@@ -1105,7 +1134,7 @@ def plan_cmd(
 @click.option(
     "--browser-channel",
     type=click.Choice(["chromium", "chrome", "msedge"]),
-    default=None,
+    default=_default_browser_channel,
     help="Playwright browser channel (defaults to bundled Chromium or VAULT_SENTINEL_BROWSER_CHANNEL).",
 )
 @click.option("--dry-run", is_flag=True)
@@ -1186,8 +1215,9 @@ def auto_rotate(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--interval", default=3600, show_default=True, type=int)
-@click.option("--alerts-dir", default=None)
+@click.option("--alerts-dir", default=_default_alerts_dir)
 @click.option("--once", is_flag=True, help="Run one scan cycle and exit.")
 @click.option("--no-hibp", is_flag=True)
 @_handle_cli_errors
@@ -1195,13 +1225,14 @@ def daemon(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     interval: int,
     alerts_dir: Optional[str],
     once: bool,
     no_hibp: bool,
 ) -> None:
     """Run periodic background leak monitoring."""
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         svc = SentinelDaemon(
             broker,
@@ -1225,17 +1256,18 @@ def daemon(
 @click.option("--vault", default=_default_vault, show_default=True)
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8765, show_default=True, type=int)
 @click.option(
     "--provider",
     type=click.Choice(["hybrid", "deterministic", "gemini", "local"]),
-    default="hybrid",
+    default=_default_provider,
     show_default=True,
 )
 @click.option("--model", default=None, help="Model name for gemini or local provider.")
 @click.option("--base-url", default="http://127.0.0.1:11434/v1", help="Base URL for local OpenAI provider.")
-@click.option("--alerts-dir", default=None, help="Directory of exported .eml / .mbox alerts.")
+@click.option("--alerts-dir", default=_default_alerts_dir, help="Directory of exported .eml / .mbox alerts.")
 @click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup in dashboard scans.")
 @click.option("--headless/--headed", default=True, show_default=True)
 @click.option("--open", "open_browser", is_flag=True, help="Open the dashboard URL in your default browser.")
@@ -1244,6 +1276,7 @@ def dashboard(
     vault: str,
     audit_log: str,
     passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
     host: str,
     port: int,
     provider: str,
@@ -1256,7 +1289,7 @@ def dashboard(
 ) -> None:
     """Launch the local-only web dashboard (refuses non-loopback hosts)."""
     assert_loopback_host(host)
-    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env)
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
     try:
         svc = SentinelDaemon(
             broker,
@@ -1313,7 +1346,12 @@ def status_cmd(
         if passphrase_env
         else os.environ.get("VAULT_SENTINEL_PASSPHRASE", "")
     )
-    pass_file_val = passphrase_file or os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
+    pass_file_val = (
+        passphrase_file
+        or os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
+        or load_config().passphrase_file
+        or ""
+    )
     vault_info: dict[str, Any] = {
         "exists": vault_path.exists(),
         "unlocked": False,
@@ -1370,7 +1408,12 @@ def _resolve_mcp_passphrase(
     passphrase_file: Optional[str],
 ) -> str:
     """Resolve vault passphrase non-interactively without touching stdio JSON-RPC."""
-    effective_file = passphrase_file or os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
+    effective_file = (
+        passphrase_file
+        or os.environ.get("VAULT_SENTINEL_PASSPHRASE_FILE", "")
+        or load_config().passphrase_file
+        or ""
+    )
     if effective_file:
         return _read_passphrase_file(effective_file)
 
@@ -1398,13 +1441,13 @@ def _resolve_mcp_passphrase(
     default=None,
     help="Optional chmod-600 file holding the vault master passphrase.",
 )
-@click.option("--alerts-dir", default=None, help="Optional directory of exported .eml / .mbox alerts.")
+@click.option("--alerts-dir", default=_default_alerts_dir, help="Optional directory of exported .eml / .mbox alerts.")
 @click.option("--no-hibp", is_flag=True, help="Disable online HIBP k-anonymity lookup by default in vault_scan.")
 @click.option("--headless/--headed", default=False, show_default=True, help="Run Playwright headed (recommended for 2FA/CAPTCHA) or headless.")
 @click.option(
     "--browser-channel",
     type=click.Choice(["chromium", "chrome", "msedge"]),
-    default=None,
+    default=_default_browser_channel,
     help="Playwright browser channel (defaults to bundled Chromium or VAULT_SENTINEL_BROWSER_CHANNEL).",
 )
 @_handle_cli_errors
@@ -1446,11 +1489,11 @@ def mcp_cmd(
 @click.option(
     "--browser-channel",
     type=click.Choice(["chromium", "chrome", "msedge"]),
-    default=None,
+    default=_default_browser_channel,
     help="Optional Playwright browser channel (e.g., chrome or msedge).",
 )
 @click.option("--no-hibp", is_flag=True)
-@click.option("--alerts-dir", default=None)
+@click.option("--alerts-dir", default=_default_alerts_dir)
 def mcp_config_cmd(
     vault: str,
     audit_log: str,
@@ -1462,11 +1505,12 @@ def mcp_config_cmd(
     alerts_dir: Optional[str],
 ) -> None:
     """Print ready-to-paste MCP client JSON configuration for Antigravity / Gemini CLI."""
+    effective_pass_file = passphrase_file or load_config().passphrase_file
     cfg = generate_mcp_client_config(
         vault_path=vault,
         audit_log=audit_log,
         passphrase_env=passphrase_env,
-        passphrase_file=passphrase_file,
+        passphrase_file=effective_pass_file,
         headed=headed,
         browser_channel=browser_channel,
         no_hibp=no_hibp,
@@ -1697,7 +1741,7 @@ def identity_status_cmd(
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
 @click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
-@click.option("--alerts-dir", default=None, help="Optional folder of dark-web / breach / broker .eml or .mbox alerts.")
+@click.option("--alerts-dir", default=_default_alerts_dir, help="Optional folder of dark-web / breach / broker .eml or .mbox alerts.")
 @click.option("--json-out", is_flag=True, help="Print IdentityScanReport JSON.")
 @_handle_cli_errors
 def identity_scan_cmd(
@@ -1866,7 +1910,7 @@ def identity_brokers_cmd(
 @click.option("--audit-log", default=_default_audit, show_default=True)
 @click.option("--passphrase-env", default=None)
 @click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
-@click.option("--clipboard-ttl", default=45, show_default=True, type=click.IntRange(5, 300))
+@click.option("--clipboard-ttl", default=_default_clipboard_ttl, show_default=True, type=click.IntRange(5, 300))
 @click.option("--no-open", is_flag=True, help="Do not open the official opt-out portal automatically.")
 @_handle_cli_errors
 def identity_optout_cmd(
@@ -1938,6 +1982,120 @@ def identity_optout_cmd(
                 break
             else:
                 click.echo("Choose n, p, e, a, l, v, r, x, or q.")
+    finally:
+        clipboard.close()
+        enc_vault.lock()
+
+
+@identity_group.command("opt-out-batch")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--tier", type=click.Choice(["critical", "high", "all"]), default="critical", show_default=True)
+@click.option("--clipboard-ttl", default=_default_clipboard_ttl, show_default=True, type=click.IntRange(5, 300))
+@click.option("--no-open", is_flag=True, help="Do not open official opt-out portals automatically.")
+@_handle_cli_errors
+def identity_optout_batch_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    tier: str,
+    clipboard_ttl: int,
+    no_open: bool,
+) -> None:
+    """Guided batch opt-out campaign through un-removed data brokers with live score tracking."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    clipboard = EphemeralClipboard()
+    try:
+        svc = IdentityShieldService(broker)
+        st = svc.get_blind_status()
+        score_before = int(st["identity_score"])
+        targets = [
+            b
+            for b in st["brokers"]
+            if b["status"] not in ("removed", "not_listed")
+            and (tier == "all" or b["risk_tier"] == tier or (tier == "high" and b["risk_tier"] in ("critical", "high")))
+        ]
+        if not targets:
+            click.secho(
+                f"All data brokers in tier '{tier}' are already cleared! Identity Score: {score_before}/100.",
+                fg="green",
+            )
+            return
+
+        click.echo(f"Starting {tier.upper()} Data-Broker Opt-Out Campaign ({len(targets)} target(s), Score: {score_before}/100)")
+        completed = 0
+        quit_all = False
+
+        for idx, b in enumerate(targets, start=1):
+            if quit_all:
+                break
+            entry = get_broker_entry(b["broker_id"])
+            assert_broker_url_allowed(entry, entry.opt_out_url)
+            svc.update_broker_status(entry.broker_id, "opt_out_in_progress")
+            click.echo(f"\n[{idx}/{len(targets)}] {entry.name} ({entry.broker_id}, tier={entry.risk_tier})")
+            click.echo(f"  Official URL : {entry.opt_out_url}")
+            click.echo(f"  Verification : {entry.verification_method} (~{entry.estimated_days} days)")
+            if not no_open:
+                click.launch(entry.opt_out_url)
+
+            def _copy(field_name: str, bid: str = entry.broker_id) -> None:
+                try:
+                    val, label = svc.resolve_profile_field_for_clipboard(
+                        field_name,  # type: ignore[arg-type]
+                        broker_id=bid,
+                    )
+                    eff = clipboard.copy_ephemeral(val, ttl_seconds=clipboard_ttl)
+                    click.secho(f"  Copied {label} to local clipboard (auto-clears in {eff}s).", fg="cyan")
+                except (ValueError, ClipboardError) as exc:
+                    click.secho(f"  Could not copy {field_name}: {exc}", fg="yellow")
+
+            while True:
+                act = click.prompt(
+                    "  Action: [n]ame, [p]hone, [e]mail, [a]ddress, [l]etter, [v]erification pending, [r]emoved, [x] not listed, [s]kip, [q]uit",
+                    default="v",
+                ).strip().lower()
+                if act in ("n", "name"):
+                    _copy("full_name")
+                elif act in ("p", "phone"):
+                    _copy("phone_number")
+                elif act in ("e", "email"):
+                    _copy("email_address")
+                elif act in ("a", "address"):
+                    _copy("street_address")
+                elif act in ("l", "letter", "ccpa"):
+                    _copy("ccpa_letter")
+                elif act in ("v", "pending"):
+                    res = svc.update_broker_status(entry.broker_id, "verification_pending")
+                    completed += 1
+                    click.secho(f"  Marked verification_pending. Score: {res['identity_score']}/100.", fg="green")
+                    break
+                elif act in ("r", "removed", "done"):
+                    res = svc.update_broker_status(entry.broker_id, "removed")
+                    completed += 1
+                    click.secho(f"  Marked removed (90-day recheck scheduled). Score: {res['identity_score']}/100.", fg="green")
+                    break
+                elif act in ("x", "not_listed"):
+                    res = svc.update_broker_status(entry.broker_id, "not_listed")
+                    completed += 1
+                    click.secho(f"  Marked not_listed. Score: {res['identity_score']}/100.", fg="green")
+                    break
+                elif act in ("s", "skip"):
+                    click.echo("  Skipped for now.")
+                    break
+                elif act in ("q", "quit"):
+                    quit_all = True
+                    break
+                else:
+                    click.echo("  Choose n, p, e, a, l, v, r, x, s, or q.")
+
+        score_after = int(svc.get_blind_status()["identity_score"])
+        click.secho(
+            f"\nCampaign finished: updated {completed}/{len(targets)} broker(s) | Identity Score: {score_before} -> {score_after}/100.",
+            fg="green",
+        )
     finally:
         clipboard.close()
         enc_vault.lock()
@@ -2033,3 +2191,270 @@ def identity_defense_cmd(
             click.echo(f"  {mark} {item['key']:<30} {item['title']}")
     finally:
         enc_vault.lock()
+
+
+@main.group("config")
+def config_group() -> None:
+    """Manage non-secret local defaults (~/.vault-sentinel/config.json)."""
+
+
+@config_group.command("show")
+@click.option("--json-out", is_flag=True, help="Print config JSON.")
+@_handle_cli_errors
+def config_show_cmd(json_out: bool) -> None:
+    """Show saved non-secret local preferences."""
+    cfg_path = default_config_path()
+    cfg = load_config(cfg_path)
+    payload = {"config_path": str(cfg_path), "exists": cfg_path.exists(), "settings": cfg.model_dump()}
+    if json_out:
+        click.echo(json.dumps(payload, indent=2))
+        return
+    click.echo(f"Config path : {cfg_path} ({'present' if cfg_path.exists() else 'defaults only'})")
+    for k, v in cfg.model_dump().items():
+        click.echo(f"  {k:<18}: {v if v is not None else '(default)'}")
+
+
+@config_group.command("set")
+@click.option("--vault", default=None, help="Default encrypted vault path.")
+@click.option("--audit-log", default=None, help="Default tamper-evident audit JSONL path.")
+@click.option("--passphrase-file", default=None, help="Default chmod-600 passphrase file path (never stores raw passphrase).")
+@click.option("--browser-channel", type=click.Choice(["chromium", "chrome", "msedge"]), default=None)
+@click.option("--provider", type=click.Choice(["hybrid", "deterministic", "gemini", "local"]), default=None)
+@click.option("--alerts-dir", default=None, help="Default folder of exported .eml/.mbox breach alerts.")
+@click.option("--clipboard-ttl", default=None, type=click.IntRange(5, 300), help="Default ephemeral clipboard TTL (seconds).")
+@_handle_cli_errors
+def config_set_cmd(
+    vault: Optional[str],
+    audit_log: Optional[str],
+    passphrase_file: Optional[str],
+    browser_channel: Optional[str],
+    provider: Optional[str],
+    alerts_dir: Optional[str],
+    clipboard_ttl: Optional[int],
+) -> None:
+    """Save non-secret default CLI/MCP preferences so you stop repeating flags."""
+    updates: dict[str, Any] = {}
+    if vault is not None:
+        updates["vault"] = str(pathlib.Path(vault).expanduser())
+    if audit_log is not None:
+        updates["audit_log"] = str(pathlib.Path(audit_log).expanduser())
+    if passphrase_file is not None:
+        updates["passphrase_file"] = str(pathlib.Path(passphrase_file).expanduser())
+    if browser_channel is not None:
+        updates["browser_channel"] = browser_channel
+    if provider is not None:
+        updates["provider"] = provider
+    if alerts_dir is not None:
+        updates["alerts_dir"] = str(pathlib.Path(alerts_dir).expanduser())
+    if clipboard_ttl is not None:
+        updates["clipboard_ttl"] = clipboard_ttl
+    if not updates:
+        raise click.ClickException("Specify at least one preference flag to set (e.g. --passphrase-file, --browser-channel).")
+
+    cfg, saved_path = update_config(updates)
+    click.secho(f"Saved non-secret preferences to {saved_path} (mode 0600).", fg="green")
+    for k in sorted(updates.keys()):
+        click.echo(f"  {k:<18}: {getattr(cfg, k)}")
+
+
+@config_group.command("reset")
+@_handle_cli_errors
+def config_reset_cmd() -> None:
+    """Delete ~/.vault-sentinel/config.json and revert to built-in defaults."""
+    removed = reset_config()
+    if removed:
+        click.secho("Removed local config.json and reverted to defaults.", fg="green")
+    else:
+        click.echo("No config.json file found; already using defaults.")
+
+
+@main.command("briefing")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--max-actions", default=12, show_default=True, type=click.IntRange(1, 30))
+@click.option("--json-out", is_flag=True, help="Print unified SecurityBriefing JSON.")
+@_handle_cli_errors
+def briefing_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    max_actions: int,
+    json_out: bool,
+) -> None:
+    """Unified zero-knowledge Security Posture Briefing (Vault + Identity Shield + Audit)."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        brief = SecurityBriefingService(broker).build_briefing(max_actions=max_actions)
+        if json_out:
+            click.echo(json.dumps(brief.model_dump(), indent=2))
+            return
+        score_color = "green" if brief.combined_score >= 80 else ("yellow" if brief.combined_score >= 55 else "red")
+        click.secho(
+            f"=== Vault Sentinel Security Briefing — Combined Score: {brief.combined_score}/100 ===",
+            fg=score_color,
+            bold=True,
+        )
+        click.echo(
+            f"  Vault Health    : {brief.vault_health_score}/100 "
+            f"(total={brief.total_credentials}, compromised={brief.compromised_credentials}, "
+            f"reused={brief.reused_credentials}, weak={brief.weak_credentials})"
+        )
+        click.echo(
+            f"  Identity Shield : {brief.identity_score}/100 "
+            f"(profile={'configured' if brief.identity_profile_configured else 'not set'}, "
+            f"open_exposures={brief.open_identity_exposures}, spam_logs={brief.spam_incidents_count}, "
+            f"brokers_cleared={brief.brokers_removed}/{brief.brokers_total})"
+        )
+        audit_badge = click.style("OK", fg="green") if brief.audit_chain_valid else click.style("TAMPERED", fg="red")
+        click.echo(f"  Audit Chain     : {audit_badge}")
+
+        if brief.quick_wins:
+            click.echo("\nQuick Wins (fastest score impact):")
+            for qw in brief.quick_wins:
+                click.echo(f"  * [{qw.domain.upper()}] {qw.title}")
+                click.echo(f"    Next: {qw.recommended_action}")
+
+        if not brief.top_actions:
+            click.secho("\nAll clear! No urgent credential or identity actions pending.", fg="green")
+            return
+        click.echo(f"\nTop {len(brief.top_actions)} Priority Actions:")
+        for idx, act in enumerate(brief.top_actions, start=1):
+            sev_color = "red" if act.severity in ("critical", "high") else ("yellow" if act.severity == "medium" else "cyan")
+            badge = click.style(f"[{act.severity.upper()} {act.priority_score:>3}]", fg=sev_color)
+            dom_tag = "[CRED]" if act.domain == "credential" else "[ID]  "
+            click.echo(f"  {idx:>2}. {badge} {dom_tag} {act.title}")
+            click.echo(f"      {act.reason}")
+            click.echo(f"      Next: {act.recommended_action}")
+    finally:
+        enc_vault.lock()
+
+
+@main.command("doctor")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-file", default=None)
+@click.option("--json-out", is_flag=True, help="Print diagnostics JSON.")
+@_handle_cli_errors
+def doctor_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_file: Optional[str],
+    json_out: bool,
+) -> None:
+    """Verify local setup, file permissions, audit chain, Playwright, and MCP readiness."""
+    res = run_environment_doctor(
+        vault_path=vault,
+        audit_log_path=audit_log,
+        passphrase_file=passphrase_file,
+    )
+    if json_out:
+        click.echo(json.dumps(res, indent=2))
+        return
+    overall_color = "green" if res["overall"] == "ok" else ("yellow" if res["overall"] == "warn" else "red")
+    click.secho(f"Vault Sentinel Doctor — Overall: {res['overall'].upper()}", fg=overall_color, bold=True)
+    for chk in res["checks"]:
+        color = "green" if chk["status"] == "ok" else ("yellow" if chk["status"] == "warn" else "red")
+        tag = click.style(f"[{chk['status'].upper():<4}]", fg=color)
+        click.echo(f"  {tag} {chk['name']:<16} {chk['detail']}")
+        if chk["fix"] and chk["status"] != "ok":
+            click.echo(f"         Fix: {chk['fix']}")
+
+
+@main.command("quickstart")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@_handle_cli_errors
+def quickstart_cmd(vault: str, audit_log: str) -> None:
+    """Guided 1-command onboarding wizard (vault, passphrase file, config, Identity Shield, CLI shim)."""
+    click.secho("Welcome to Vault Sentinel Quickstart (Zero-Knowledge Local Setup)", fg="cyan", bold=True)
+    vpath = pathlib.Path(vault).expanduser()
+    apath = pathlib.Path(audit_log).expanduser()
+    vpath.parent.mkdir(parents=True, exist_ok=True)
+    apath.parent.mkdir(parents=True, exist_ok=True)
+
+    passphrase = ""
+    if not vpath.exists():
+        click.echo(f"\n1. Creating a new Argon2id + AES-256-GCM encrypted vault at {vpath}")
+        passphrase = click.prompt("Choose a strong master passphrase", hide_input=True, confirmation_prompt=True)
+        use_fast = os.environ.get("VAULT_SENTINEL_FAST_KDF") == "1"
+        kdf = FAST_TEST_KDF if use_fast else DEFAULT_KDF
+        fw = RedactionFirewall()
+        audit = TamperEvidentAuditLog(apath, firewall=fw)
+        enc = LocalEncryptedVault.create(vpath, passphrase, kdf_params=kdf, firewall=fw)
+        audit.log_event("vault.initialized", details={"vault_path": str(vpath), "via": "quickstart"})
+        enc.lock()
+        click.secho(f"   Initialized encrypted vault at {vpath}", fg="green")
+    else:
+        click.echo(f"\n1. Found existing encrypted vault at {vpath}")
+        passphrase = _resolve_passphrase(None, confirm=False)
+
+    cfg_updates: dict[str, Any] = {
+        "vault": str(vpath),
+        "audit_log": str(apath),
+    }
+
+    default_pf = _default_dir() / "passphrase.txt"
+    if click.confirm(
+        f"\n2. Save passphrase to chmod-600 file ({default_pf}) so CLI & MCP work without re-typing?",
+        default=True,
+    ):
+        default_pf.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(default_pf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (passphrase + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(default_pf, 0o600)
+        except OSError:
+            pass
+        cfg_updates["passphrase_file"] = str(default_pf)
+        click.secho(f"   Saved chmod-600 passphrase file: {default_pf}", fg="green")
+
+    channel = click.prompt(
+        "\n3. Preferred Playwright browser channel (chromium, chrome, or msedge)",
+        type=click.Choice(["chromium", "chrome", "msedge"]),
+        default=load_config().browser_channel or "chromium",
+    )
+    if channel != "chromium":
+        cfg_updates["browser_channel"] = channel
+
+    _, cfg_path = update_config(cfg_updates)
+    click.secho(f"   Saved non-secret preferences to {cfg_path}", fg="green")
+
+    if click.confirm("\n4. Set up encrypted Identity Shield profile now (name/phone/email for anti-spam protection)?", default=True):
+        fw = RedactionFirewall()
+        audit = TamperEvidentAuditLog(apath, firewall=fw)
+        enc = LocalEncryptedVault.open(vpath, passphrase, firewall=fw)
+        try:
+            broker = SecretBroker(enc, fw, audit)
+            full_name = click.prompt("   Full name", default="", show_default=False).strip()
+            raw_phones = click.prompt("   Phone number(s), comma-separated", default="", show_default=False)
+            raw_emails = click.prompt("   Email address(es), comma-separated", default="", show_default=False)
+            profile = IdentityProfile(
+                full_name=full_name,
+                phone_numbers=[p.strip() for p in raw_phones.split(",") if p.strip()],
+                email_addresses=[e.strip() for e in raw_emails.split(",") if e.strip()],
+            )
+            view = IdentityShieldService(broker).set_profile(profile)
+            click.secho(
+                f"   Encrypted Identity Profile saved ({view.full_name_masked or 'configured'}).",
+                fg="green",
+            )
+        finally:
+            enc.lock()
+
+    if click.confirm("\n5. Install global 'vault-sentinel' launcher shim (run without activating .venv)?", default=False):
+        shim_res = install_cli_shim()
+        click.secho(f"   Installed global launcher: {shim_res.shim_path}", fg="green")
+
+    click.secho("\nQuickstart complete! Recommended next commands:", fg="cyan", bold=True)
+    click.echo("  vault-sentinel doctor            # Verify setup & permissions")
+    click.echo("  vault-sentinel briefing          # View unified Vault + Identity score & top priorities")
+    click.echo("  vault-sentinel dashboard --open  # Launch local loopback web UI")
+    click.echo("  vault-sentinel mcp-config        # Print ready-to-paste Antigravity (agy) MCP JSON")
+

@@ -47,7 +47,7 @@ flowchart TB
 
     subgraph TRUSTED["Trusted Local Vault & Broker Zone (In-Process Python)"]
         BROKER["SecretBroker — Domain Pinning & Two-Phase Orchestration"]
-        MCP["VaultSentinelMCPServer — Stdio JSON-RPC 2.0 (19 Blind Tools)"]
+        MCP["VaultSentinelMCPServer — Stdio JSON-RPC 2.0 (30 Blind Tools)"]
         AGENT["BlindRotationAgent — Tool Loop & Relogin Verification"]
         BROWSER["BlindBrowserSession — Playwright Chromium Direct fill()"]
 
@@ -343,9 +343,11 @@ flowchart LR
 | [`models.py`](../src/vault_sentinel/models.py) | `Boundary` | Separates trusted `VaultEntry` / `IdentityProfile` from `BlindCredentialView` / `BlindIdentityProfile`, `ScanReport`, `IdentityProtectionPlan`, and health score calculators. |
 | [`redaction.py`](../src/vault_sentinel/redaction.py) | `Boundary` | `RedactionFirewall` scrubbing raw, URL, Base64/URL-safe Base64, HTML-escaped, and JSON-escaped credential and identity PII variants with interception telemetry. |
 | [`audit.py`](../src/vault_sentinel/audit.py) | `Boundary` | `TamperEvidentAuditLog` with `SHA-256` hash chaining, `0o600` `fsync` writes, and full-chain verification. |
-| [`mcp_server.py`](../src/vault_sentinel/mcp_server.py) | `Boundary` | Zero-dependency stdio JSON-RPC 2.0 MCP server (`VaultSentinelMCPServer`) exposing 28 blind triage, Playwright rotation, assisted rotation, and Identity Shield / broker opt-out tools. |
+| [`mcp_server.py`](../src/vault_sentinel/mcp_server.py) | `Boundary` | Zero-dependency stdio JSON-RPC 2.0 MCP server (`VaultSentinelMCPServer`) exposing **30 blind tools** across unified briefings, metadata updates, Playwright rotation, assisted rotation, and Identity Shield / broker opt-outs. |
+| [`briefing.py`](../src/vault_sentinel/briefing.py) | `Boundary` | `SecurityBriefingService` computing the weighted Combined Security Score (Vault + Identity + Audit), Quick Wins, deduplicated top-priority queue, and `run_environment_doctor()` diagnostics. |
+| [`config.py`](../src/vault_sentinel/config.py) | `Boundary` | `SentinelConfig` local non-secret preference store (`~/.vault-sentinel/config.json`, `0o600`) with strict secret-key rejection. |
 | [`identity.py`](../src/vault_sentinel/identity.py) | `Trusted` | `IdentityShieldService`, `IdentityAlertParser`, curated 14-broker opt-out catalog, vault PII/breach correlation, spam-call triage, 90-day rechecks, and `0o600` CCPA/GDPR deletion letter generator. |
-| [`clipboard.py`](../src/vault_sentinel/clipboard.py) | `Trusted` | `EphemeralClipboard` cross-platform OS clipboard with `SHA-256`-guarded auto-clear TTL for zero-knowledge assisted rotation and data-broker opt-outs. |
+| [`clipboard.py`](../src/vault_sentinel/clipboard.py) | `Trusted` | `EphemeralClipboard` cross-platform OS clipboard with `SHA-256`-guarded auto-clear TTL for zero-knowledge assisted rotation, dashboard 1-click copy, and data-broker opt-outs. |
 | [`crypto.py`](../src/vault_sentinel/crypto.py) | `Trusted` | `Argon2id`, `AES-256-GCM`, `zero_bytearray()`, CSPRNG password generator, `blind_hmac_fingerprint()`, and entropy estimator. |
 | [`vault/local.py`](../src/vault_sentinel/vault/local.py) | `Trusted` | `LocalEncryptedVault` with `RLock`, nested `batch_write()`, atomic save, metadata CRUD, encrypted `IdentityState`, two-phase rotation, and `rekey`. |
 | [`vault/adapters.py`](../src/vault_sentinel/vault/adapters.py) | `Trusted` | `KeePassXCAdapter` and `BitwardenAdapter` passing secrets strictly via stdin/env (never CLI argv). |
@@ -353,15 +355,15 @@ flowchart LR
 | [`vault/exporters.py`](../src/vault_sentinel/vault/exporters.py) | `Trusted` | `ChromeCSVExporter` exporting rotated (or filtered) entries to Chrome CSV with atomic `0o600` writes and blind `ExportSummary` reporting. |
 | [`broker.py`](../src/vault_sentinel/broker.py) | `Trusted` | `SecretBroker` enforcing HTTPS & `allowed_domains` pinning (`is_url_allowed`), candidate generation, adaptive `regenerate_candidate()`, PII firewall syncing, and browser secret release. |
 | [`policy.py`](../src/vault_sentinel/policy.py) | `Trusted` | `parse_site_password_policy()` & `is_password_policy_rejection()` adapting candidate length and symbol pools to strict target-site rules. |
-| [`browser/blind_browser.py`](../src/vault_sentinel/browser/blind_browser.py) | `Trusted` | `BlindBrowserSession` using Playwright Chromium with visible-only selectors, pinned iframe inspection & `fill()`, overlay dismissal, W3C `/.well-known/change-password` probing, and HITL detection. |
+| [`browser/blind_browser.py`](../src/vault_sentinel/browser/blind_browser.py) | `Trusted` | `BlindBrowserSession` using Playwright Chromium with open Shadow DOM traversal (`host >> inner`), visible-only selectors, pinned iframe inspection & `fill()`, overlay dismissal, W3C `/.well-known/change-password` probing, and HITL/CAPTCHA assisted-fallback hints. |
 | [`detectors/`](../src/vault_sentinel/detectors/) | `Trusted` | `HIBPKAnonymityDetector`, `PasswordHygieneAuditor`, and `GoogleAlertEmailParser` / `LocalImapAlertSource`. |
-| [`daemon.py`](../src/vault_sentinel/daemon.py) | `Trusted` | `SentinelDaemon` periodic scanning with offline warning resilience and `generate_systemd_unit()`. |
-| [`agent.py`](../src/vault_sentinel/agent.py) | `Orchestrator` | `BlindRotationAgent` running the sanitized 12-tool blind loop, `thought_steps` forwarding, loop warnings, progress callbacks, and 1-step/2-step re-login checks. |
+| [`daemon.py`](../src/vault_sentinel/daemon.py) | `Trusted` | `SentinelDaemon` periodic unified scanning (HIBP + Hygiene + Alerts + Identity Shield) with offline warning resilience and `generate_systemd_unit()`. |
+| [`agent.py`](../src/vault_sentinel/agent.py) | `Orchestrator` | `BlindRotationAgent` running the sanitized 12-tool blind loop, `thought_steps` forwarding, loop warnings, progress callbacks, automatic `change_password_url` learning, and 1-step/2-step re-login checks. |
 | [`orchestrator.py`](../src/vault_sentinel/orchestrator.py) | `Orchestrator` | `RemediationOrchestrator` performing blind risk scoring/triage (`RemediationPlan`), autonomous batch campaigns (`BatchRemediationReport`), and post-rotation reuse re-audits. |
 | [`llm/hybrid.py`](../src/vault_sentinel/llm/hybrid.py) | `Untrusted` | `HybridLLMProvider` combining deterministic fast-path with automatic LLM escalation and duplicate-action loop recovery. |
 | [`llm/gemini.py`](../src/vault_sentinel/llm/gemini.py) | `Untrusted` | `GeminiProvider` using `google-genai` Interactions API (`gemini-4-hydrogen`, `store=False`, stateless `thought` signature replay, retries). |
 | [`llm/local_openai.py`](../src/vault_sentinel/llm/local_openai.py) | `Untrusted` | `OpenAICompatibleProvider` for 100% offline Ollama / LM Studio / vLLM inference with defensive tool argument parsing. |
 | [`llm/deterministic.py`](../src/vault_sentinel/llm/deterministic.py) | `Untrusted` | `DeterministicRuleProvider` zero-API-key rule planner supporting 1-step & 2-step logins, overlays, adaptive policy negotiation, well-known discovery, HITL, and fast error abort. |
-| [`dashboard/`](../src/vault_sentinel/dashboard/) | `Presentation` | Loopback-only FastAPI app + strict-CSP vanilla HTML/CSS/JS security console with Autonomous Remediation modal and Identity Shield panel. |
-| [`cli.py`](../src/vault_sentinel/cli.py) | `Presentation` | Click CLI (`init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `export-csv`, `shred`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `rotate-assisted`, `identity ...`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`, `install-cli`, `uninstall-cli`). |
+| [`dashboard/`](../src/vault_sentinel/dashboard/) | `Presentation` | Loopback-only FastAPI app + strict-CSP vanilla HTML/CSS/JS console with View Tabs, Unified Priorities (`/api/briefing`), Assisted Rotation modal, 1-click local clipboard copy, keyboard shortcuts, and Identity Shield. |
+| [`cli.py`](../src/vault_sentinel/cli.py) | `Presentation` | Click CLI (`quickstart`, `briefing`, `doctor`, `config`, `init`, `add`, `edit`, `remove`, `rekey`, `list`, `import-csv`, `export-csv`, `shred`, `scan`, `parse-alert`, `plan`, `auto-rotate`, `rotate`, `rotate-assisted`, `identity ...`, `mcp`, `mcp-config`, `daemon`, `dashboard`, `status`, `systemd-unit`, `verify-audit`, `install-cli`, `uninstall-cli`). |
 | [`launcher.py`](../src/vault_sentinel/launcher.py) | `Presentation` | Cross-platform zero-venv `vault-sentinel` launcher shim installer/uninstaller (`%LOCALAPPDATA%\vault-sentinel\bin` / `~/.local/bin`). |
