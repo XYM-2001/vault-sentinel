@@ -404,6 +404,10 @@ h3 {
   margin-bottom: 14px;
 }
 
+.section-subhead {
+  margin-top: 16px;
+}
+
 .controls-right {
   display: flex;
   flex-wrap: wrap;

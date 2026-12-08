@@ -21,7 +21,15 @@ from ..crypto import (
     encrypt_envelope,
     zero_bytearray,
 )
-from ..models import ArchivedPassword, BlindCredentialView, VaultEntry, utc_now_iso
+from ..models import (
+    ArchivedPassword,
+    BlindCredentialView,
+    BlindIdentityProfile,
+    IdentityProfile,
+    IdentityState,
+    VaultEntry,
+    utc_now_iso,
+)
 from ..redaction import RedactionFirewall
 from .base import (
     CredentialNotFoundError,
@@ -49,6 +57,7 @@ class LocalEncryptedVault(VaultBackend):
         kdf_params: KdfParams,
         audit_key: bytes,
         entries: dict[str, VaultEntry],
+        identity_state: Optional[IdentityState] = None,
         firewall: Optional[RedactionFirewall] = None,
         master_passphrase_hint: Optional[str] = None,
     ) -> None:
@@ -59,6 +68,7 @@ class LocalEncryptedVault(VaultBackend):
         self._kdf_params = kdf_params
         self._audit_key = audit_key
         self._entries: dict[str, VaultEntry] = entries
+        self._identity: IdentityState = identity_state or IdentityState()
         self._firewall = firewall
         self._locked = False
         self._batch_depth = 0
@@ -93,6 +103,7 @@ class LocalEncryptedVault(VaultBackend):
             kdf_params=kdf_params,
             audit_key=audit_key,
             entries={},
+            identity_state=IdentityState(),
             firewall=firewall,
             master_passphrase_hint=passphrase,
         )
@@ -135,6 +146,12 @@ class LocalEncryptedVault(VaultBackend):
             handle: VaultEntry.model_validate(entry_data)
             for handle, entry_data in raw_entries.items()
         }
+        raw_identity = payload.get("identity")
+        identity_state = (
+            IdentityState.model_validate(raw_identity)
+            if isinstance(raw_identity, dict)
+            else IdentityState()
+        )
         return cls(
             vault_path,
             key=bytearray(raw_key),
@@ -142,6 +159,7 @@ class LocalEncryptedVault(VaultBackend):
             kdf_params=kdf_params,
             audit_key=audit_key,
             entries=entries,
+            identity_state=identity_state,
             firewall=firewall,
             master_passphrase_hint=passphrase,
         )
@@ -170,6 +188,9 @@ class LocalEncryptedVault(VaultBackend):
             for abandoned in entry.abandoned_candidates:
                 if abandoned.password:
                     active.add(abandoned.password)
+        if self._identity.profile is not None:
+            for pii_val in self._identity.profile.iter_sensitive_values():
+                active.add(pii_val)
         return active
 
     def _reconcile_firewall_secrets(self) -> None:
@@ -190,9 +211,15 @@ class LocalEncryptedVault(VaultBackend):
         for abandoned in entry.abandoned_candidates:
             self._register_secret(abandoned.password)
 
+    def _register_identity_secrets(self) -> None:
+        if self._identity.profile is not None:
+            for pii_val in self._identity.profile.iter_sensitive_values():
+                self._register_secret(pii_val)
+
     def _register_all_entries(self) -> None:
         for entry in self._entries.values():
             self._register_entry_secrets(entry)
+        self._register_identity_secrets()
 
     def attach_firewall(self, firewall: RedactionFirewall) -> None:
         with self._lock:
@@ -229,10 +256,11 @@ class LocalEncryptedVault(VaultBackend):
 
     def _write_atomic_unlocked(self) -> None:
         key_buf = self._require_unlocked()
-        payload = {
+        payload: dict[str, Any] = {
             "version": VAULT_VERSION,
             "audit_key": b64u_encode(self._audit_key),
             "entries": {h: e.model_dump() for h, e in self._entries.items()},
+            "identity": self._identity.model_dump(),
         }
         plaintext = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         envelope = encrypt_envelope(plaintext, bytes(key_buf), VAULT_AAD)
@@ -530,6 +558,30 @@ class LocalEncryptedVault(VaultBackend):
             self._require_unlocked()
             return self._audit_key
 
+    def get_identity_state(self) -> IdentityState:
+        with self._lock:
+            self._require_unlocked()
+            return self._identity.model_copy(deep=True)
+
+    def save_identity_state(self, state: IdentityState) -> None:
+        with self._lock:
+            self._require_unlocked()
+            self._identity = state.model_copy(deep=True)
+            self._register_identity_secrets()
+            self._reconcile_firewall_secrets()
+            self.save()
+
+    def set_identity_profile(self, profile: IdentityProfile) -> BlindIdentityProfile:
+        with self._lock:
+            self._require_unlocked()
+            updated = profile.model_copy(deep=True)
+            updated.updated_at = utc_now_iso()
+            self._identity.profile = updated
+            self._register_identity_secrets()
+            self._reconcile_firewall_secrets()
+            self.save()
+            return updated.to_blind_view()
+
     def lock(self) -> None:
         with self._lock:
             if self._locked:
@@ -542,6 +594,7 @@ class LocalEncryptedVault(VaultBackend):
                     self._firewall.unregister(secret)
             self._registered_secrets.clear()
             self._entries.clear()
+            self._identity = IdentityState()
             self._audit_key = b""
             self._batch_depth = 0
             self._batch_dirty = False

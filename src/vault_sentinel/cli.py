@@ -21,6 +21,13 @@ from .daemon import SentinelDaemon, generate_systemd_unit
 from .dashboard.app import assert_loopback_host, create_dashboard_app, run_dashboard
 from .detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
 from .detectors.hygiene import PasswordHygieneAuditor
+from .identity import (
+    DEFENSE_PORTALS,
+    IdentityShieldService,
+    assert_broker_url_allowed,
+    generate_deletion_request_letter,
+    get_broker_entry,
+)
 from .launcher import install_cli_shim, uninstall_cli_shim
 from .llm.base import LLMProvider
 from .llm.deterministic import DeterministicRuleProvider
@@ -30,7 +37,9 @@ from .llm.local_openai import OpenAICompatibleProvider
 from .mcp_server import VaultSentinelMCPServer, generate_mcp_client_config
 from .models import (
     HitlPrompt,
+    IdentityProfile,
     PasswordPolicy,
+    PiiFieldType,
     RotationProgressEvent,
     compute_vault_health_score,
 )
@@ -1551,3 +1560,476 @@ def uninstall_cli_cmd(
             click.echo("Removed launcher directory from User PATH.")
     else:
         click.echo(res.reason)
+
+
+@main.group("identity")
+def identity_group() -> None:
+    """Zero-knowledge Identity Shield: spam-call defense, PII breach correlation & broker opt-outs."""
+
+
+@identity_group.command("setup")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--full-name", default=None, help="Full legal name to protect (encrypted locally).")
+@click.option("--alias", "aliases", multiple=True, help="Optional alias / maiden name (repeatable).")
+@click.option("--phone", "phones", multiple=True, help="Phone number to protect (repeatable).")
+@click.option("--email", "emails", multiple=True, help="Email address to protect (repeatable).")
+@click.option("--street", default=None, help="Optional street address.")
+@click.option("--city", default=None, help="Optional city.")
+@click.option("--state", "state_region", default=None, help="Optional state/region (e.g. CA).")
+@click.option("--postal-code", default=None, help="Optional ZIP/postal code.")
+@click.option("--country", default="US", show_default=True)
+@click.option("--non-interactive", is_flag=True, help="Do not prompt for omitted fields.")
+@_handle_cli_errors
+def identity_setup_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    full_name: Optional[str],
+    aliases: tuple[str, ...],
+    phones: tuple[str, ...],
+    emails: tuple[str, ...],
+    street: Optional[str],
+    city: Optional[str],
+    state_region: Optional[str],
+    postal_code: Optional[str],
+    country: str,
+    non_interactive: bool,
+) -> None:
+    """Configure your encrypted local Identity Profile (stored inside Argon2id/AES-256-GCM vault)."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        existing = enc_vault.get_trusted_identity_profile() or IdentityProfile()
+        if not non_interactive and full_name is None and not phones and not emails:
+            click.echo(
+                "Configuring encrypted local Identity Profile (protected by RedactionFirewall; never sent to any LLM)."
+            )
+            full_name = click.prompt("Full name", default=existing.full_name, show_default=False)
+            raw_phones = click.prompt(
+                "Phone number(s), comma-separated",
+                default=",".join(existing.phone_numbers),
+                show_default=False,
+            )
+            phones = tuple(p.strip() for p in raw_phones.split(",") if p.strip())
+            raw_emails = click.prompt(
+                "Email address(es), comma-separated",
+                default=",".join(existing.email_addresses),
+                show_default=False,
+            )
+            emails = tuple(e.strip() for e in raw_emails.split(",") if e.strip())
+            if street is None:
+                street = click.prompt("Street address (optional, Enter to skip)", default=existing.street_address, show_default=False)
+            if city is None:
+                city = click.prompt("City (optional, Enter to skip)", default=existing.city, show_default=False)
+            if state_region is None:
+                state_region = click.prompt("State/Region (optional, Enter to skip)", default=existing.state_region, show_default=False)
+            if postal_code is None:
+                postal_code = click.prompt("ZIP / Postal code (optional, Enter to skip)", default=existing.postal_code, show_default=False)
+
+        profile = IdentityProfile(
+            full_name=(full_name if full_name is not None else existing.full_name).strip(),
+            aliases=list(aliases) if aliases else list(existing.aliases),
+            phone_numbers=[p.strip() for p in phones if p.strip()] if phones else list(existing.phone_numbers),
+            email_addresses=[e.strip() for e in emails if e.strip()] if emails else list(existing.email_addresses),
+            street_address=(street if street is not None else existing.street_address).strip(),
+            city=(city if city is not None else existing.city).strip(),
+            state_region=(state_region if state_region is not None else existing.state_region).strip(),
+            postal_code=(postal_code if postal_code is not None else existing.postal_code).strip(),
+            country=country.strip() or existing.country or "US",
+        )
+        svc = IdentityShieldService(broker)
+        view = svc.set_profile(profile)
+        click.secho("Encrypted Identity Profile saved (all PII variants registered in RedactionFirewall).", fg="green")
+        click.echo(
+            f"  Name   : {view.full_name_masked or '(not set)'}\n"
+            f"  Phones : {', '.join(view.phones_masked) or '(none)'}\n"
+            f"  Emails : {', '.join(view.emails_masked) or '(none)'}\n"
+            f"  Address: {view.address_masked or '(not set)'}"
+        )
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("status")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--json-out", is_flag=True, help="Print blind Identity Shield status JSON.")
+@_handle_cli_errors
+def identity_status_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    json_out: bool,
+) -> None:
+    """Show blind Identity Protection Score, masked profile, defenses, and broker opt-out summary."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        st = IdentityShieldService(broker).get_blind_status()
+        if json_out:
+            click.echo(json.dumps(st, indent=2))
+            return
+        prof = st["profile"]
+        click.echo(f"Identity Protection Score : {st['identity_score']}/100")
+        click.echo(
+            f"Protected Profile         : "
+            f"{prof['full_name_masked'] or 'not configured'} | "
+            f"phones={prof['phones_masked']} | emails={prof['emails_masked']}"
+        )
+        click.echo(
+            f"Exposures / Spam / Brokers: open_exposures={st['open_exposures']}, "
+            f"spam_incidents={st['spam_incidents_count']}, "
+            f"brokers_cleared={st['brokers_removed']}/{st['brokers_total']}"
+        )
+        enabled_defs = [d["key"] for d in st["defense_items"] if d["enabled"]]
+        click.echo(f"Active Defenses ({len(enabled_defs)}/{len(st['defense_items'])})    : {', '.join(enabled_defs) or 'none yet'}")
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("scan")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--alerts-dir", default=None, help="Optional folder of dark-web / breach / broker .eml or .mbox alerts.")
+@click.option("--json-out", is_flag=True, help="Print IdentityScanReport JSON.")
+@_handle_cli_errors
+def identity_scan_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    alerts_dir: Optional[str],
+    json_out: bool,
+) -> None:
+    """Correlate vault breaches, PII blast radius, dark-web/breach alerts, and broker rechecks."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        rep = IdentityShieldService(broker).scan_identity(alerts_dir=alerts_dir)
+        if json_out:
+            click.echo(json.dumps(rep.model_dump(), indent=2))
+            return
+        click.echo(
+            f"Identity Scan Complete — Score: {rep.identity_score}/100 | "
+            f"open_exposures={rep.open_exposures}, new={rep.new_exposures}, "
+            f"recheck_due={rep.recheck_due_brokers}, spam_incidents={rep.spam_incidents_count}"
+        )
+        for w in rep.warnings:
+            click.secho(f"  [WARNING] {w}", fg="yellow")
+        for exp in rep.exposures:
+            if exp.status not in ("open", "in_progress"):
+                continue
+            color = "red" if exp.severity in ("critical", "high") else "yellow"
+            badge = click.style(f"[{exp.severity.upper()}]", fg=color)
+            click.echo(f"  - {badge} {exp.source_name}: {exp.summary}")
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("plan")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--max-actions", default=15, show_default=True, type=click.IntRange(1, 40))
+@click.option("--json-out", is_flag=True)
+@_handle_cli_errors
+def identity_plan_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    max_actions: int,
+    json_out: bool,
+) -> None:
+    """Generate a prioritized Identity Protection & Anti-Spam-Call Action Plan."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        plan = IdentityShieldService(broker).build_protection_plan(max_actions=max_actions)
+        if json_out:
+            click.echo(json.dumps(plan.model_dump(), indent=2))
+            return
+        click.echo(
+            f"Identity Protection Plan — Score: {plan.identity_score}/100 | "
+            f"open_exposures={plan.open_exposures}, spam_incidents={plan.spam_incidents_count}, "
+            f"brokers_cleared={plan.brokers_removed}/{plan.brokers_total}"
+        )
+        for idx, act in enumerate(plan.actions, start=1):
+            color = "red" if act.severity in ("critical", "high") else "yellow"
+            badge = click.style(f"[{act.severity.upper()} {act.priority_score:>3}]", fg=color)
+            click.echo(f"  {idx:>2}. {badge} {act.title}")
+            click.echo(f"      {act.reason}")
+            if act.recommended_tool:
+                click.echo(f"      Next: {act.recommended_tool}")
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("log-spam")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option(
+    "--channel",
+    type=click.Choice(["phone_call", "sms_smishing", "voicemail", "email_phishing"]),
+    default="phone_call",
+    show_default=True,
+)
+@click.option(
+    "--knew",
+    "known_pii",
+    multiple=True,
+    type=click.Choice(["full_name", "phone_number", "email_address", "home_address", "date_of_birth", "ssn", "financial"]),
+    help="PII class the spammer knew (repeatable; defaults to full_name & phone_number).",
+)
+@click.option("--impersonated", default="", help="Impersonated org/category (e.g. bank, carrier, delivery).")
+@click.option("--caller-last4", default="", help="Optional last 4 digits of spoofed caller ID.")
+@click.option("--notes", default="", help="Optional short non-PII note.")
+@_handle_cli_errors
+def identity_log_spam_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    channel: str,
+    known_pii: tuple[str, ...],
+    impersonated: str,
+    caller_last4: str,
+    notes: str,
+) -> None:
+    """Log a spam call / smishing incident to escalate broker opt-outs & SIM-swap defenses."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        fields: Optional[list[PiiFieldType]] = list(known_pii) if known_pii else None  # type: ignore[assignment]
+        res = IdentityShieldService(broker).log_spam_incident(
+            channel=channel,  # type: ignore[arg-type]
+            caller_known_pii=fields,
+            impersonated_org=impersonated,
+            caller_last4=caller_last4,
+            notes=notes,
+        )
+        inc = res["incident"]
+        click.secho(
+            f"Logged {inc['incident_id']} ({inc['channel']}, known={inc['caller_known_pii']}). "
+            f"Identity Score: {res['identity_score']}/100.",
+            fg="yellow",
+        )
+        click.echo("Next: run 'vault-sentinel identity plan' to see prioritized spam-call defenses & opt-outs.")
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("brokers")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--tier", type=click.Choice(["all", "critical", "high", "medium"]), default="all", show_default=True)
+@click.option("--json-out", is_flag=True)
+@_handle_cli_errors
+def identity_brokers_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    tier: str,
+    json_out: bool,
+) -> None:
+    """List curated data-broker opt-out targets and your removal status."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        brokers = IdentityShieldService(broker).get_blind_status()["brokers"]
+        if tier != "all":
+            brokers = [b for b in brokers if b["risk_tier"] == tier]
+        if json_out:
+            click.echo(json.dumps(brokers, indent=2))
+            return
+        for b in brokers:
+            st = b["status"]
+            color = "green" if st in ("removed", "not_listed") else ("red" if b["risk_tier"] == "critical" else "yellow")
+            badge = click.style(f"[{st}]", fg=color)
+            click.echo(f"  {b['broker_id']:<22} {b['name']:<26} ({b['risk_tier']:<8}) {badge}  {b['opt_out_url']}")
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("opt-out")
+@click.argument("broker_id")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--clipboard-ttl", default=45, show_default=True, type=click.IntRange(5, 300))
+@click.option("--no-open", is_flag=True, help="Do not open the official opt-out portal automatically.")
+@_handle_cli_errors
+def identity_optout_cmd(
+    broker_id: str,
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    clipboard_ttl: int,
+    no_open: bool,
+) -> None:
+    """Guided zero-knowledge data-broker opt-out in your system browser with auto-clearing clipboard."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    clipboard = EphemeralClipboard()
+    try:
+        entry = get_broker_entry(broker_id)
+        assert_broker_url_allowed(entry, entry.opt_out_url)
+        svc = IdentityShieldService(broker)
+        svc.update_broker_status(entry.broker_id, "opt_out_in_progress")
+
+        click.echo(f"Data-Broker Opt-Out: {entry.name} ({entry.broker_id})")
+        click.echo(f"Official URL : {entry.opt_out_url}")
+        click.echo(f"Verification : {entry.verification_method} (~{entry.estimated_days} days)")
+        if not no_open:
+            click.launch(entry.opt_out_url)
+
+        def _copy(field_name: str) -> None:
+            try:
+                val, label = svc.resolve_profile_field_for_clipboard(
+                    field_name,  # type: ignore[arg-type]
+                    broker_id=entry.broker_id,
+                )
+                eff = clipboard.copy_ephemeral(val, ttl_seconds=clipboard_ttl)
+                click.secho(f"Copied {label} to local clipboard (auto-clears in {eff}s).", fg="cyan")
+            except (ValueError, ClipboardError) as exc:
+                click.secho(f"Could not copy {field_name}: {exc}", fg="yellow")
+
+        while True:
+            act = click.prompt(
+                "Action: [n]ame, [p]hone, [e]mail, [a]ddress, [l]etter (CCPA), [v]erification pending, [r]emoved, [x] not listed, [q]uit",
+                default="v",
+            ).strip().lower()
+            if act in ("n", "name"):
+                _copy("full_name")
+            elif act in ("p", "phone"):
+                _copy("phone_number")
+            elif act in ("e", "email"):
+                _copy("email_address")
+            elif act in ("a", "address"):
+                _copy("street_address")
+            elif act in ("l", "letter", "ccpa"):
+                _copy("ccpa_letter")
+            elif act in ("v", "pending"):
+                res = svc.update_broker_status(entry.broker_id, "verification_pending")
+                click.secho(f"Marked {entry.name} as verification_pending. Identity Score: {res['identity_score']}/100.", fg="green")
+                break
+            elif act in ("r", "removed", "done"):
+                res = svc.update_broker_status(entry.broker_id, "removed")
+                click.secho(
+                    f"Marked {entry.name} as removed (90-day recheck scheduled). Identity Score: {res['identity_score']}/100.",
+                    fg="green",
+                )
+                break
+            elif act in ("x", "not_listed"):
+                res = svc.update_broker_status(entry.broker_id, "not_listed")
+                click.secho(f"Marked {entry.name} as not_listed. Identity Score: {res['identity_score']}/100.", fg="green")
+                break
+            elif act in ("q", "quit"):
+                break
+            else:
+                click.echo("Choose n, p, e, a, l, v, r, x, or q.")
+    finally:
+        clipboard.close()
+        enc_vault.lock()
+
+
+@identity_group.command("deletion-letter")
+@click.argument("broker_id")
+@click.argument("output_path", type=click.Path(dir_okay=False))
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--framework", type=click.Choice(["ccpa", "gdpr"]), default="ccpa", show_default=True)
+@_handle_cli_errors
+def identity_deletion_letter_cmd(
+    broker_id: str,
+    output_path: str,
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    framework: str,
+) -> None:
+    """Write a formal CCPA/CPRA or GDPR Art. 17 deletion request letter to a 0o600 local file (zero stdout PII)."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        profile = enc_vault.get_trusted_identity_profile()
+        if profile is None:
+            raise click.ClickException("Identity profile is not configured. Run 'vault-sentinel identity setup' first.")
+        entry = get_broker_entry(broker_id)
+        _, summary = generate_deletion_request_letter(
+            profile,
+            entry,
+            framework=framework,  # type: ignore[arg-type]
+            output_path=output_path,
+        )
+        broker.audit_log.log_event(
+            "identity.deletion_letter_generated",
+            details={
+                "broker_id": entry.broker_id,
+                "framework": framework,
+                "included_fields": summary["included_fields"],
+                "filename": pathlib.Path(output_path).name,
+            },
+        )
+        click.secho(
+            f"Wrote {framework.upper()} deletion request for {entry.name} to {output_path} (mode 0600, fields={summary['included_fields']}).",
+            fg="green",
+        )
+        click.echo(f"Remember to shred it once sent: vault-sentinel shred \"{output_path}\"")
+    finally:
+        enc_vault.lock()
+
+
+@identity_group.command("defense")
+@click.option("--vault", default=_default_vault, show_default=True)
+@click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option("--passphrase-env", default=None)
+@click.option("--passphrase-file", default=None, help="Read master passphrase from a chmod-600 file (or VAULT_SENTINEL_PASSPHRASE_FILE).")
+@click.option("--enable", "enable_keys", multiple=True, type=click.Choice(sorted(DEFENSE_PORTALS.keys())))
+@click.option("--disable", "disable_keys", multiple=True, type=click.Choice(sorted(DEFENSE_PORTALS.keys())))
+@click.option("--open-portal", default=None, type=click.Choice(sorted(k for k, p in DEFENSE_PORTALS.items() if p.portal_url)))
+@_handle_cli_errors
+def identity_defense_cmd(
+    vault: str,
+    audit_log: str,
+    passphrase_env: Optional[str],
+    passphrase_file: Optional[str],
+    enable_keys: tuple[str, ...],
+    disable_keys: tuple[str, ...],
+    open_portal: Optional[str],
+) -> None:
+    """View or update anti-spam-call, SIM-swap lock, and credit-freeze defenses."""
+    enc_vault, broker = _open_broker(vault, audit_log, passphrase_env, passphrase_file)
+    try:
+        svc = IdentityShieldService(broker)
+        updates: dict[str, bool] = {}
+        for k in enable_keys:
+            updates[k] = True
+        for k in disable_keys:
+            updates[k] = False
+        if updates:
+            res = svc.update_defenses(updates)
+            click.secho(f"Updated defenses. Identity Protection Score: {res['identity_score']}/100.", fg="green")
+        if open_portal:
+            portal = DEFENSE_PORTALS[open_portal]
+            if portal.portal_url:
+                click.echo(f"Opening {portal.title}: {portal.portal_url}")
+                click.launch(portal.portal_url)
+        st = svc.get_blind_status()
+        for item in st["defense_items"]:
+            mark = click.style("[ON ]", fg="green") if item["enabled"] else click.style("[OFF]", fg="yellow")
+            click.echo(f"  {mark} {item['key']:<30} {item['title']}")
+    finally:
+        enc_vault.lock()

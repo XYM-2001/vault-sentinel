@@ -83,7 +83,7 @@ class SecretBroker:
         self.sync_firewall()
 
     def sync_firewall(self) -> None:
-        """Ensure every secret currently in the vault is registered in RedactionFirewall."""
+        """Ensure every secret and identity PII variant in the vault is registered in RedactionFirewall."""
         for entry in self.vault.iter_trusted_entries():
             self.firewall.register(entry.username)
             self.firewall.register(entry.current_password)
@@ -92,10 +92,23 @@ class SecretBroker:
                 self.firewall.register(arch.password)
             for ab in entry.abandoned_candidates:
                 self.firewall.register(ab.password)
+        profile = self.vault.get_trusted_identity_profile()
+        if profile is not None:
+            for pii_val in profile.iter_sensitive_values():
+                self.firewall.register(pii_val)
 
     def sanitize_for_llm(self, payload: Any, *, context: str = "llm_boundary") -> Any:
         """Scrub all registered secrets from any payload crossing to LLM, logs, or UI."""
         return self.firewall.scrub_obj(payload, context=context, emit_callback=True)
+
+    def get_blind_identity_profile(self) -> Any:
+        """Return scrubbed masked identity profile metadata (zero raw PII)."""
+        from .models import BlindIdentityProfile
+
+        view = self.vault.get_blind_identity_profile()
+        return BlindIdentityProfile.model_validate(
+            self.sanitize_for_llm(view.model_dump(), context="broker.identity_profile")
+        )
 
     def list_credentials(self) -> list[BlindCredentialView]:
         views = self.vault.list_blind_views()

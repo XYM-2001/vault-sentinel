@@ -19,11 +19,15 @@ from ..crypto import generate_secure_password
 from ..daemon import SentinelDaemon
 from ..detectors.email_alerts import GoogleAlertEmailParser, match_alerts_to_vault
 from ..detectors.hygiene import PasswordHygieneAuditor
+from ..identity import IdentityShieldService
 from ..llm.base import LLMProvider
 from ..llm.deterministic import DeterministicRuleProvider
 from ..models import (
+    BrokerOptOutStatus,
     HitlPrompt,
+    IdentityProfile,
     PasswordPolicy,
+    PiiFieldType,
     RotationProgressEvent,
     RotationResult,
     compute_vault_health_score,
@@ -120,6 +124,35 @@ class CsvImportRequest(BaseModel):
 
 class ParseAlertRequest(BaseModel):
     eml_text: str = Field(..., min_length=1)
+
+
+class IdentityProfileRequest(BaseModel):
+    full_name: str = ""
+    aliases: list[str] = Field(default_factory=list)
+    phone_numbers: list[str] = Field(default_factory=list)
+    email_addresses: list[str] = Field(default_factory=list)
+    street_address: str = ""
+    city: str = ""
+    state_region: str = ""
+    postal_code: str = ""
+    country: str = "US"
+
+
+class SpamIncidentRequest(BaseModel):
+    channel: Literal["phone_call", "sms_smishing", "voicemail", "email_phishing"] = "phone_call"
+    caller_known_pii: list[PiiFieldType] = Field(default_factory=lambda: ["full_name", "phone_number"])
+    impersonated_org: str = ""
+    caller_last4: str = ""
+    notes: str = ""
+
+
+class DefenseUpdateRequest(BaseModel):
+    updates: dict[str, bool]
+
+
+class BrokerStatusRequest(BaseModel):
+    status: BrokerOptOutStatus
+    notes: str = ""
 
 
 class HitlCoordinator:
@@ -579,6 +612,67 @@ def create_dashboard_app(
             },
             context="dashboard.audit",
         )
+
+    identity_service = IdentityShieldService(broker)
+
+    @app.get("/api/identity/status", dependencies=[Depends(require_token)])
+    async def api_identity_status() -> dict[str, Any]:
+        return identity_service.get_blind_status()
+
+    @app.post("/api/identity/profile", dependencies=[Depends(require_token)])
+    async def api_identity_profile(body: IdentityProfileRequest) -> dict[str, Any]:
+        profile = IdentityProfile(
+            full_name=body.full_name.strip(),
+            aliases=[a.strip() for a in body.aliases if a.strip()],
+            phone_numbers=[p.strip() for p in body.phone_numbers if p.strip()],
+            email_addresses=[e.strip() for e in body.email_addresses if e.strip()],
+            street_address=body.street_address.strip(),
+            city=body.city.strip(),
+            state_region=body.state_region.strip(),
+            postal_code=body.postal_code.strip(),
+            country=body.country.strip() or "US",
+        )
+        view = identity_service.set_profile(profile)
+        return broker.sanitize_for_llm(
+            {"profile": view.model_dump(), "status": identity_service.get_blind_status()},
+            context="dashboard.identity_profile",
+        )
+
+    @app.post("/api/identity/scan", dependencies=[Depends(require_token)])
+    async def api_identity_scan() -> dict[str, Any]:
+        report = await asyncio.to_thread(
+            lambda: identity_service.scan_identity(alerts_dir=daemon.alerts_dir)
+        )
+        return report.model_dump()
+
+    @app.get("/api/identity/plan", dependencies=[Depends(require_token)])
+    async def api_identity_plan(max_actions: int = 20) -> dict[str, Any]:
+        plan = identity_service.build_protection_plan(max_actions=max(1, min(max_actions, 40)))
+        return plan.model_dump()
+
+    @app.post("/api/identity/spam", dependencies=[Depends(require_token)])
+    async def api_identity_spam(body: SpamIncidentRequest) -> dict[str, Any]:
+        return identity_service.log_spam_incident(
+            channel=body.channel,
+            caller_known_pii=body.caller_known_pii,
+            impersonated_org=body.impersonated_org,
+            caller_last4=body.caller_last4,
+            notes=body.notes,
+        )
+
+    @app.patch("/api/identity/defenses", dependencies=[Depends(require_token)])
+    async def api_identity_defenses(body: DefenseUpdateRequest) -> dict[str, Any]:
+        try:
+            return identity_service.update_defenses(body.updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/identity/brokers/{broker_id}", dependencies=[Depends(require_token)])
+    async def api_identity_broker(broker_id: str, body: BrokerStatusRequest) -> dict[str, Any]:
+        try:
+            return identity_service.update_broker_status(broker_id, body.status, notes=body.notes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app
 

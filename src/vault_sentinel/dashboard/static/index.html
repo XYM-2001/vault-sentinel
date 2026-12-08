@@ -150,6 +150,48 @@
       </div>
     </section>
 
+    <section class="panel" aria-labelledby="identity-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="identity-heading">Identity Shield &amp; Anti-Spam Defense (Blind Masked View)</h2>
+          <p id="identity-profile-summary" class="sub">Protect your name, phone number, email, and address against spam callers and data brokers.</p>
+        </div>
+        <div class="controls-right">
+          <span id="identity-score-badge" class="badge neutral">Identity Score: —/100</span>
+          <button id="identity-scan-btn" type="button" class="btn btn-secondary">Scan Identity</button>
+          <button id="identity-spam-btn" type="button" class="btn btn-secondary">Log Spam Call</button>
+          <button id="identity-profile-btn" type="button" class="btn btn-primary">Identity Profile</button>
+        </div>
+      </div>
+
+      <div id="identity-exposures-wrap" class="activity-list"></div>
+
+      <div class="controls-bar section-subhead">
+        <strong>Spam-Call &amp; Identity Hardening Checklist</strong>
+        <span id="identity-brokers-summary" class="sub">Brokers cleared: —</span>
+      </div>
+      <div id="identity-defenses-list" class="activity-list"></div>
+
+      <div class="controls-bar section-subhead">
+        <strong>Top People-Search &amp; Data-Broker Opt-Out Tracker</strong>
+        <span class="sub">Update status as you submit opt-outs (90-day re-scrape recheck scheduled automatically on removal).</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Broker</th>
+              <th>Tier</th>
+              <th>Verification</th>
+              <th>Status</th>
+              <th class="col-actions">Opt-Out Portal</th>
+            </tr>
+          </thead>
+          <tbody id="identity-broker-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="panel" aria-labelledby="audit-heading">
       <div class="panel-header">
         <div>
@@ -323,6 +365,86 @@
         <button type="button" id="remediation-run-btn" class="btn btn-primary">Auto-Rotate All</button>
       </div>
     </div>
+  </dialog>
+
+  <dialog id="identity-profile-modal" class="modal" aria-labelledby="identity-profile-modal-title">
+    <form id="identity-profile-form" method="dialog" class="modal-card">
+      <div class="modal-header">
+        <h3 id="identity-profile-modal-title">Encrypted Identity Profile (Write-Only)</h3>
+        <button type="button" id="identity-profile-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <p class="sub">Encrypted locally inside your Argon2id/AES-256-GCM vault and registered in RedactionFirewall. Raw values are never echoed back to the browser or any LLM.</p>
+        <label class="field">
+          <span>Full Name</span>
+          <input id="id-full-name" type="text" placeholder="Jane Doe" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Phone Number(s) (comma-separated)</span>
+          <input id="id-phones" type="text" placeholder="555-010-1234" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Email Address(es) (comma-separated)</span>
+          <input id="id-emails" type="text" placeholder="user@example.com" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Street Address (optional)</span>
+          <input id="id-street" type="text" placeholder="123 Main St" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>City / State / ZIP (optional)</span>
+          <div class="controls-right">
+            <input id="id-city" type="text" placeholder="City" autocomplete="off" />
+            <input id="id-state" type="text" placeholder="ST" autocomplete="off" />
+            <input id="id-postal" type="text" placeholder="ZIP" autocomplete="off" />
+          </div>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="identity-profile-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="submit" id="identity-profile-submit" class="btn btn-primary">Save Encrypted Profile</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="spam-modal" class="modal" aria-labelledby="spam-modal-title">
+    <form id="spam-form" method="dialog" class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h3 id="spam-modal-title">Log Spam Call / Smishing Incident</h3>
+        <button type="button" id="spam-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>Channel</span>
+          <select id="spam-channel" class="input-control">
+            <option value="phone_call">Phone Call</option>
+            <option value="sms_smishing">SMS / Smishing</option>
+            <option value="voicemail">Voicemail</option>
+            <option value="email_phishing">Email Phishing</option>
+          </select>
+        </label>
+        <div class="field">
+          <span>What personal info did the caller know?</span>
+          <label class="toggle-inline"><input type="checkbox" class="spam-pii-check" value="full_name" checked /><span>Full Name</span></label>
+          <label class="toggle-inline"><input type="checkbox" class="spam-pii-check" value="phone_number" checked /><span>Phone Number</span></label>
+          <label class="toggle-inline"><input type="checkbox" class="spam-pii-check" value="home_address" /><span>Home Address</span></label>
+          <label class="toggle-inline"><input type="checkbox" class="spam-pii-check" value="email_address" /><span>Email Address</span></label>
+          <label class="toggle-inline"><input type="checkbox" class="spam-pii-check" value="financial" /><span>Bank / Financial Info</span></label>
+        </div>
+        <label class="field">
+          <span>Impersonated Organization (optional)</span>
+          <input id="spam-org" type="text" placeholder="e.g., bank, carrier, delivery" />
+        </label>
+        <label class="field">
+          <span>Caller ID Last 4 Digits (optional)</span>
+          <input id="spam-last4" type="text" maxlength="4" placeholder="1234" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="spam-modal-cancel" class="btn btn-secondary">Cancel</button>
+        <button type="submit" id="spam-modal-submit" class="btn btn-primary">Log Incident</button>
+      </div>
+    </form>
   </dialog>
 
   <script src="/static/app.js"></script>

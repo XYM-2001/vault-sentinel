@@ -60,7 +60,8 @@ For component diagrams, state machines, and trust boundaries, see **[docs/ARCHIT
 | **Multi-Source Leak Detection** | Combines **HIBP k-anonymity** (`Add-Padding: true`), **Blind Hygiene Audit** (HMAC reuse, entropy, patterns, age), and local **Breach Alert Email Parsing** (`.eml` / `.mbox` / read-only IMAP) into a `0–100` Vault Health Score. |
 | **Lockout-Safe Vault Storage** | `Argon2id` (64 MiB, 3 iters, 4 lanes) + `AES-256-GCM` with `0o600` atomic `os.fsync()` + `os.replace()`. Two-phase `pending_password` staging verifies re-login before archiving the old password. |
 | **Chrome, Bitwarden & KeePassXC Sync** | Imports multi-manager CSVs with deduplication and `--shred-source`. Exports rotated entries via `export-csv --wait-and-shred`, or updates **Bitwarden** and **KeePassXC** vaults directly. |
-| **Local-Only Dashboard & Audit Trail** | Loopback-only (`127.0.0.1`) FastAPI UI with strict CSP, `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, live HITL prompts, and a tamper-evident `SHA-256` hash-chained `audit.jsonl`. |
+| **Identity Shield & Anti-Spam Defense** | Stores your encrypted identity profile (name, phones, emails, address) inside `default.vault`, registers all PII formatting variants in `RedactionFirewall`, correlates breached high-PII accounts & dark-web/broker alerts, prioritizes carrier SIM-swap/DNC/credit-freeze defenses, automates guided data-broker opt-outs (14 curated people-search brokers with 90-day rechecks), and generates `0o600` CCPA/GDPR deletion letters locally. |
+| **Local-Only Dashboard & Audit Trail** | Loopback-only (`127.0.0.1`) FastAPI UI with strict CSP, `Origin`/`Sec-Fetch-Site` blocking, per-session `X-Sentinel-Token`, live HITL prompts, Identity Shield console, and a tamper-evident `SHA-256` hash-chained `audit.jsonl`. |
 
 ---
 
@@ -195,8 +196,33 @@ vault-sentinel mcp-config --passphrase-file ~/.vault-sentinel/passphrase.txt
 
 Paste the printed `mcpServers` block into your MCP client config and prompt in plain English:
 > *"Scan my vault, show my Vault Health Score and top at-risk accounts, and rotate the highest-risk credential."*
+> *"I've been getting spam calls that know my name and phone number — log this incident, scan my identity exposures, and guide me through locking down my phone and opting out of the top data brokers."*
 
 When a site requires 2FA/MFA or a CAPTCHA, the browser pauses so you can complete verification directly in the open Chromium window—never paste OTP codes into chat. If a site blocks automated browsers altogether (such as strict Cloudflare Turnstile, hardware passkeys, or banking portals), the MCP server switches cleanly to **assisted system-browser rotation** (`rotation_assisted_start` / `rotation_assisted_copy`), copying your newly generated password directly to your local auto-clearing clipboard and opening the site in your regular browser—still with zero plaintext exposed to the AI.
+
+---
+
+## Identity Shield & Anti-Spam-Call Defense
+
+Getting spam calls where callers already know your **name and phone number** usually traces back to **people-search data brokers** (Whitepages, TruePeopleSearch, FastPeopleSearch, USPhoneBook, Spokeo, BeenVerified, Intelius) and **breached telecom/retail/delivery accounts**. Vault Sentinel's zero-knowledge **Identity Shield** protects your personal identity without ever sharing raw PII with an LLM:
+
+```bash
+# 1. Encrypt your identity profile locally (registers all name/phone/email/address variants in RedactionFirewall)
+vault-sentinel identity setup
+
+# 2. Log spam calls & scan breached high-PII accounts + dark-web/broker alert emails
+vault-sentinel identity log-spam --knew full_name --knew phone_number --impersonated carrier
+vault-sentinel identity scan --alerts-dir ~/alerts-eml/
+
+# 3. Get a prioritized action plan (SIM-swap lock, spam filter, National DNC, Tier-1 broker opt-outs, credit freezes)
+vault-sentinel identity plan
+
+# 4. Run guided zero-knowledge opt-outs (opens official removal URL & copies PII locally via auto-clearing clipboard)
+vault-sentinel identity opt-out whitepages
+
+# 5. Generate a local 0o600 CCPA/CPRA or GDPR Art. 17 deletion letter (never prints PII to stdout)
+vault-sentinel identity deletion-letter whitepages ~/Downloads/whitepages-ccpa.txt --framework ccpa
+```
 
 ---
 
@@ -250,6 +276,19 @@ sequenceDiagram
 | `vault-sentinel parse-alert <eml>` | Strip PII from an `.eml` breach alert and flag matching vault handles. |
 | `vault-sentinel plan` | Generate a blind risk-ranked remediation plan (`--min-severity`, `--json-out`). |
 
+### Identity Shield & Anti-Spam-Call Defense
+| Command | Description |
+| --- | --- |
+| `vault-sentinel identity setup` | Encrypt your local Identity Profile (name, phones, emails, address) and register PII variants in `RedactionFirewall`. |
+| `vault-sentinel identity status` | Show blind Identity Protection Score (`0–100`), masked profile, active defenses, and broker opt-out counts. |
+| `vault-sentinel identity scan` | Correlate breached high-PII vault accounts, PII blast radius, alert emails, and 90-day broker rechecks. |
+| `vault-sentinel identity plan` | Generate a prioritized spam-call & identity-hardening plan (SIM-swap lock, DNC, Tier-1 opt-outs, credit freezes). |
+| `vault-sentinel identity log-spam` | Record a spam call / smishing incident (what PII caller knew) to immediately escalate defenses and opt-outs. |
+| `vault-sentinel identity brokers` | List the 14 curated data-broker removal targets and your current opt-out status (`--tier`). |
+| `vault-sentinel identity opt-out <broker_id>` | Guided zero-knowledge opt-out in your system browser using an auto-clearing local clipboard. |
+| `vault-sentinel identity deletion-letter <broker_id> <out>` | Write a `0o600` CCPA/CPRA or GDPR Art. 17 deletion letter locally (zero stdout PII). |
+| `vault-sentinel identity defense` | Inspect, toggle, or open official portals for SIM-swap lock, carrier filtering, National DNC, and credit freezes. |
+
 ### Password Rotation
 | Command | Description |
 | --- | --- |
@@ -260,7 +299,7 @@ sequenceDiagram
 ### MCP, Dashboard, Daemon & Audit
 | Command | Description |
 | --- | --- |
-| `vault-sentinel mcp` | Run the zero-knowledge stdio MCP server for Antigravity (`agy`) and Gemini CLI. |
+| `vault-sentinel mcp` | Run the zero-knowledge stdio MCP server (28 blind credential & Identity Shield tools) for Antigravity (`agy`) and Gemini CLI. |
 | `vault-sentinel mcp-config` | Print ready-to-paste `mcpServers` JSON configuration for your MCP client. |
 | `vault-sentinel dashboard` | Launch loopback-only FastAPI dashboard (`--provider`, `--no-hibp`, `--open`). |
 | `vault-sentinel daemon` | Run periodic background scanning (`--interval`, `--once`, `--alerts-dir`). |
@@ -286,22 +325,23 @@ vault-sentinel/
 │   ├── agent.py                 # BlindRotationAgent orchestration, tool loop & relogin check
 │   ├── audit.py                 # SHA-256 hash-chained tamper-evident audit log
 │   ├── broker.py                # SecretBroker (domain pinning, two-phase & adaptive regen)
-│   ├── cli.py                   # Click CLI entrypoint (24 commands)
+│   ├── cli.py                   # Click CLI entrypoint (vault, rotation, MCP & identity commands)
 │   ├── clipboard.py             # EphemeralClipboard (SHA-256-guarded auto-clearing local clipboard)
 │   ├── crypto.py                # Argon2id, AES-256-GCM, CSPRNG, HMAC-SHA-256
 │   ├── daemon.py                # Periodic monitoring daemon & systemd unit generator
+│   ├── identity.py              # Zero-knowledge Identity Shield, broker catalog & CCPA/GDPR letters
 │   ├── launcher.py              # Zero-venv cross-platform global CLI shim installer
-│   ├── mcp_server.py            # Zero-knowledge stdio MCP server for Antigravity / MCP hosts
-│   ├── models.py                # VaultEntry, BlindCredentialView, Remediation & Health models
+│   ├── mcp_server.py            # Zero-knowledge stdio MCP server (28 blind tools) for agy / MCP hosts
+│   ├── models.py                # VaultEntry, IdentityProfile, Blind views, Remediation & Health models
 │   ├── orchestrator.py          # Blind risk triage & autonomous batch remediation campaigns
 │   ├── policy.py                # Adaptive target-site password policy parser
-│   ├── redaction.py             # RedactionFirewall (multi-encoding secret scrubber)
+│   ├── redaction.py             # RedactionFirewall (multi-encoding secret & PII scrubber)
 │   ├── browser/                 # BlindBrowserSession (Playwright, overlays, iframes, well-known)
-│   ├── dashboard/               # Loopback FastAPI app + strict-CSP static UI
+│   ├── dashboard/               # Loopback FastAPI app + strict-CSP static UI + Identity Shield
 │   ├── detectors/               # HIBP k-anonymity, blind hygiene, email alert parser
 │   ├── llm/                     # Hybrid, Gemini Interactions API, Local OpenAI, Deterministic
 │   └── vault/                   # LocalEncryptedVault, KeePassXC/Bitwarden adapters, CSV importer/exporter
-├── tests/                       # Unit, adversarial zero-knowledge, MCP, & Playwright E2E suite
+├── tests/                       # Unit, adversarial zero-knowledge, Identity Shield, MCP & E2E suite
 ├── README.md
 └── SECURITY.md                  # Trust model, cryptographic spec & anti-exfiltration controls
 ```

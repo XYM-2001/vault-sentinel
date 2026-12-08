@@ -16,6 +16,7 @@
 
   const state = {
     status: null,
+    identity: null,
     credentials: [],
     auditEntries: [],
     hitlItems: [],
@@ -393,23 +394,112 @@
     }
   }
 
+  function renderIdentity() {
+    const id = state.identity;
+    if (!id) return;
+    const scoreBadge = el('identity-score-badge');
+    if (scoreBadge) {
+      const s = Number(id.identity_score ?? 0);
+      scoreBadge.textContent = `Identity Score: ${s}/100`;
+      scoreBadge.className = s >= 80 ? 'badge ok' : (s >= 50 ? 'badge warn' : 'badge danger');
+    }
+    const summaryEl = el('identity-profile-summary');
+    if (summaryEl) {
+      const p = id.profile || {};
+      if (p.configured) {
+        const parts = [
+          p.full_name_masked || 'Name set',
+          (p.phones_masked || []).length ? `Phones: ${p.phones_masked.join(', ')}` : 'No phone',
+          (p.emails_masked || []).length ? `Emails: ${p.emails_masked.join(', ')}` : 'No email',
+        ];
+        summaryEl.textContent = `Protected Profile (Masked): ${parts.join(' · ')} · Spam incidents: ${id.spam_incidents_count || 0}`;
+      } else {
+        summaryEl.textContent = 'Encrypted identity profile not configured yet. Click "Identity Profile" (or run vault-sentinel identity setup) to protect your name & phone.';
+      }
+    }
+    const brokersSumEl = el('identity-brokers-summary');
+    if (brokersSumEl) {
+      brokersSumEl.textContent = `Brokers cleared: ${id.brokers_removed || 0} / ${id.brokers_total || 0} · Open exposures: ${id.open_exposures || 0}`;
+    }
+
+    const expWrap = el('identity-exposures-wrap');
+    if (expWrap) {
+      const openExps = (id.exposures || []).filter((e) => e.status === 'open' || e.status === 'in_progress');
+      if (!openExps.length) {
+        expWrap.innerHTML = '<div class="sub">No open identity exposures detected yet. Log a spam call or click "Scan Identity" to correlate breached accounts.</div>';
+      } else {
+        expWrap.innerHTML = openExps.slice(0, 8).map((e) => {
+          const cls = e.severity === 'critical' || e.severity === 'high' ? 'danger' : 'warn';
+          return `<div class="activity-row">
+            <div>
+              <span class="badge ${cls}">${escapeHtml(String(e.severity || '').toUpperCase())}</span>
+              <strong>${escapeHtml(e.source_name)}</strong>
+              <div class="sub">${escapeHtml(e.summary)}</div>
+            </div>
+            <span class="badge neutral">${escapeHtml((e.exposed_fields || []).join(', '))}</span>
+          </div>`;
+        }).join('');
+      }
+    }
+
+    const defWrap = el('identity-defenses-list');
+    if (defWrap) {
+      defWrap.innerHTML = (id.defense_items || []).map((d) => {
+        const portalLink = d.portal_url
+          ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(d.portal_url)}" target="_blank" rel="noopener noreferrer">Open Portal</a>`
+          : '';
+        return `<div class="activity-row">
+          <label class="toggle-inline">
+            <input type="checkbox" data-defense-key="${escapeHtml(d.key)}" ${d.enabled ? 'checked' : ''} />
+            <span><strong>${escapeHtml(d.title)}</strong></span>
+          </label>
+          <div class="controls-right">
+            <span class="badge ${d.enabled ? 'ok' : 'warn'}">${d.enabled ? 'Enabled' : 'Pending'}</span>
+            ${portalLink}
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    const brokerBody = el('identity-broker-rows');
+    if (brokerBody) {
+      const statuses = ['unverified', 'listed', 'opt_out_in_progress', 'verification_pending', 'removed', 'recheck_due', 'not_listed'];
+      brokerBody.innerHTML = (id.brokers || []).map((b) => {
+        const tierCls = b.risk_tier === 'critical' ? 'danger' : (b.risk_tier === 'high' ? 'warn' : 'neutral');
+        const opts = statuses.map((st) =>
+          `<option value="${escapeHtml(st)}" ${b.status === st ? 'selected' : ''}>${escapeHtml(st)}</option>`
+        ).join('');
+        return `<tr>
+          <td><strong>${escapeHtml(b.name)}</strong><div class="sub">${escapeHtml(b.spam_call_note || '')}</div></td>
+          <td><span class="badge ${tierCls}">${escapeHtml(String(b.risk_tier || '').toUpperCase())}</span></td>
+          <td class="sub">${escapeHtml(b.verification_method || '')}</td>
+          <td><select class="input-control" data-broker-status="${escapeHtml(b.broker_id)}">${opts}</select></td>
+          <td class="col-actions"><a class="btn btn-secondary btn-sm" href="${escapeHtml(b.opt_out_url)}" target="_blank" rel="noopener noreferrer">Opt-Out</a></td>
+        </tr>`;
+      }).join('');
+    }
+  }
+
   async function refreshAll() {
-    const [status, credentials, hitl, audit] = await Promise.all([
+    const [status, credentials, hitl, audit, identity] = await Promise.all([
       api('/api/status'),
       api('/api/credentials'),
       api('/api/hitl'),
       api('/api/audit?limit=100'),
+      api('/api/identity/status'),
     ]);
     state.status = status;
     state.credentials = credentials;
     state.hitlItems = hitl;
     state.activeRotations = status.active_rotations || [];
     state.auditEntries = audit.entries || [];
+    state.identity = identity;
 
     renderStatus();
     renderActiveRotations();
     renderHitl();
     renderCredentials();
+    renderIdentity();
     renderAudit();
     updateFastPolling();
   }
@@ -811,6 +901,133 @@
       state.auditSearch = ev.target.value;
       renderAudit();
     });
+
+    const idScanBtn = el('identity-scan-btn');
+    if (idScanBtn) {
+      idScanBtn.addEventListener('click', async () => {
+        idScanBtn.disabled = true;
+        setToast('Running zero-knowledge Identity Shield exposure scan…');
+        try {
+          const rep = await api('/api/identity/scan', { method: 'POST' });
+          setToast(`Identity scan finished: score=${rep.identity_score}/100, open_exposures=${rep.open_exposures}.`);
+          await refreshAll();
+        } catch (err) {
+          setToast('Identity scan failed: ' + err.message, true);
+        } finally {
+          idScanBtn.disabled = false;
+        }
+      });
+    }
+
+    const idProfBtn = el('identity-profile-btn');
+    if (idProfBtn) {
+      idProfBtn.addEventListener('click', () => el('identity-profile-modal').showModal());
+    }
+    const idProfClose = el('identity-profile-close');
+    if (idProfClose) idProfClose.addEventListener('click', () => el('identity-profile-modal').close());
+    const idProfCancel = el('identity-profile-cancel');
+    if (idProfCancel) idProfCancel.addEventListener('click', () => el('identity-profile-modal').close());
+    const idProfForm = el('identity-profile-form');
+    if (idProfForm) {
+      idProfForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const phones = el('id-phones').value.split(',').map((s) => s.trim()).filter(Boolean);
+        const emails = el('id-emails').value.split(',').map((s) => s.trim()).filter(Boolean);
+        try {
+          await api('/api/identity/profile', {
+            method: 'POST',
+            body: JSON.stringify({
+              full_name: el('id-full-name').value.trim(),
+              phone_numbers: phones,
+              email_addresses: emails,
+              street_address: el('id-street').value.trim(),
+              city: el('id-city').value.trim(),
+              state_region: el('id-state').value.trim(),
+              postal_code: el('id-postal').value.trim(),
+            }),
+          });
+          // Clear write-only PII inputs immediately from DOM memory
+          ['id-full-name', 'id-phones', 'id-emails', 'id-street', 'id-city', 'id-state', 'id-postal'].forEach((k) => {
+            if (el(k)) el(k).value = '';
+          });
+          el('identity-profile-modal').close();
+          setToast('Encrypted Identity Profile saved & registered in RedactionFirewall.');
+          await refreshAll();
+        } catch (err) {
+          setToast('Identity profile error: ' + err.message, true);
+        }
+      });
+    }
+
+    const spamBtn = el('identity-spam-btn');
+    if (spamBtn) spamBtn.addEventListener('click', () => el('spam-modal').showModal());
+    const spamClose = el('spam-modal-close');
+    if (spamClose) spamClose.addEventListener('click', () => el('spam-modal').close());
+    const spamCancel = el('spam-modal-cancel');
+    if (spamCancel) spamCancel.addEventListener('click', () => el('spam-modal').close());
+    const spamForm = el('spam-form');
+    if (spamForm) {
+      spamForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const checked = Array.from(document.querySelectorAll('.spam-pii-check:checked')).map((c) => c.value);
+        try {
+          const res = await api('/api/identity/spam', {
+            method: 'POST',
+            body: JSON.stringify({
+              channel: el('spam-channel').value,
+              caller_known_pii: checked.length ? checked : ['full_name', 'phone_number'],
+              impersonated_org: el('spam-org').value.trim(),
+              caller_last4: el('spam-last4').value.trim(),
+            }),
+          });
+          el('spam-org').value = '';
+          el('spam-last4').value = '';
+          el('spam-modal').close();
+          setToast(`Spam incident logged. Identity Score: ${res.identity_score}/100.`);
+          await refreshAll();
+        } catch (err) {
+          setToast('Spam log error: ' + err.message, true);
+        }
+      });
+    }
+
+    const defList = el('identity-defenses-list');
+    if (defList) {
+      defList.addEventListener('change', async (ev) => {
+        const box = ev.target.closest('input[data-defense-key]');
+        if (!box) return;
+        const key = box.getAttribute('data-defense-key');
+        try {
+          const res = await api('/api/identity/defenses', {
+            method: 'PATCH',
+            body: JSON.stringify({ updates: { [key]: box.checked } }),
+          });
+          setToast(`Updated defense '${key}'. Identity Score: ${res.identity_score}/100.`);
+          await refreshAll();
+        } catch (err) {
+          setToast('Defense update error: ' + err.message, true);
+        }
+      });
+    }
+
+    const brokerRows = el('identity-broker-rows');
+    if (brokerRows) {
+      brokerRows.addEventListener('change', async (ev) => {
+        const sel = ev.target.closest('select[data-broker-status]');
+        if (!sel) return;
+        const brokerId = sel.getAttribute('data-broker-status');
+        try {
+          const res = await api(`/api/identity/brokers/${encodeURIComponent(brokerId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: sel.value }),
+          });
+          setToast(`Updated ${brokerId} -> ${sel.value}. Identity Score: ${res.identity_score}/100.`);
+          await refreshAll();
+        } catch (err) {
+          setToast('Broker update error: ' + err.message, true);
+        }
+      });
+    }
 
     window.setInterval(() => {
       if (document.visibilityState === 'visible') {

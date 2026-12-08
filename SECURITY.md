@@ -93,7 +93,8 @@ flowchart TB
 6. **Zero Server-Side LLM Retention** — `GeminiProvider` defaults to `store=False` on the Gemini Interactions API (replaying encrypted `thought` signatures across stateless turns), and `OpenAICompatibleProvider` supports 100% offline local inference (Ollama / LM Studio / vLLM).
 7. **Loopback-Only Hardened Dashboard** — Binds strictly to `127.0.0.1` / `localhost` / `::1`, blocks `Sec-Fetch-Site: cross-site` and non-loopback `Origin` headers with `HTTP 403`, enforces strict CSP (`script-src 'self'`), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and constant-time per-session `X-Sentinel-Token` authentication.
 8. **Minimized Plaintext CSV Export & Guaranteed Shredding** — `vault-sentinel export-csv` runs strictly inside the trusted local CLI (never exposed via MCP tools or the dashboard), defaults to **rotated-only** entries, writes atomically with `0o600` permissions, locks and zeroes derived vault keys before pausing in `--wait-and-shred` mode, and shreds the CSV (random bytes + zeros + `fsync` + `unlink`) on completion or `Ctrl+C`.
-9. **Ephemeral Hash-Guarded Local Clipboard (Assisted Rotation)** — For sites that block automated browsers (strict CAPTCHAs, hardware passkeys, banking/SSO), `rotation_assisted_start`, `rotation_assisted_copy`, and `vault-sentinel rotate-assisted` copy secrets directly from local Python to the OS clipboard without passing secrets via argv or MCP stdout. `EphemeralClipboard` tracks only the secret's `SHA-256` digest, auto-clears after a bounded TTL (default 45s) only if unchanged, and clears immediately on commit, abort, or shutdown.
+9. **Ephemeral Hash-Guarded Local Clipboard (Assisted Rotation & Identity Opt-Out)** — For sites that block automated browsers (strict CAPTCHAs, hardware passkeys, banking/SSO, people-search opt-out portals), assisted rotation and Identity Shield copy secrets or encrypted PII fields directly from local Python to the OS clipboard without passing plaintext via argv or MCP stdout. `EphemeralClipboard` tracks only the value's `SHA-256` digest, auto-clears after a bounded TTL (default 45s) only if unchanged, and clears immediately on commit, update, abort, or shutdown.
+10. **Encrypted Identity Profile & Multi-Variant PII Firewall** — Personal identity assets (`full_name`, aliases, phone numbers, email addresses, street address, postal code) live inside the same `Argon2id` + `AES-256-GCM` vault envelope, are scrubbed from memory on `lock()`, and register all common phone/name case and formatting variants (`(555) 014-8921`, `555-014-8921`, `+15550148921`, etc.) in `RedactionFirewall`. Formal CCPA/GDPR deletion request letters are written only to local `0o600` files or `EphemeralClipboard` — never returned to LLMs or MCP hosts.
 
 ---
 
@@ -101,7 +102,7 @@ flowchart TB
 
 | Threat | Attack Vector | Vault Sentinel Mitigation |
 | --- | --- | --- |
-| **LLM Credential Exfiltration** | Model echoes or logs secrets from prompts or tool outputs | Blind-LLM boundary + opaque handles + `RedactionFirewall` + E2E transcript assertions |
+| **LLM Credential & PII Exfiltration** | Model echoes or logs secrets/PII from prompts or tool outputs | Blind-LLM boundary + opaque handles + masked PII views + `RedactionFirewall` + E2E transcript assertions |
 | **Hostile-Page Prompt Injection** | Page injects instructions or echoes typed secrets into DOM text | `BlindBrowserSession` never reads `.value`; `RedactionFirewall` scrubs raw/encoded echoes |
 | **Open-Redirect / Phishing** | Site redirects login or post-MFA flow to an attacker domain | `assert_url_allowed()` enforces HTTPS + `allowed_domains` pinning on every action |
 | **Account Lockout Mid-Rotation** | Browser crash or silent rejection after generating candidate | Two-phase `pending_password` + clean-context re-login check + history preservation |
@@ -110,7 +111,8 @@ flowchart TB
 | **Audit Log Forgery** | Attacker alters or deletes records in `audit.jsonl` | `SHA-256` hash-chained JSONL verified by `verify-audit` and `/api/audit` |
 | **Accidental PII Commit to Repo** | Developer commits `.vault`, `.csv`, `.eml`, keys, or real emails | `scripts/check_no_pii.py` guard enforced in unit tests and CI |
 | **Lingering Plaintext Export CSV** | Temporary Chrome sync CSV left on disk after import | Rotated-only default + `0o600` atomic write + `--wait-and-shred` + `vault-sentinel shred` |
-| **Lingering Clipboard Secret** | Assisted-mode password left in OS clipboard after pasting | `EphemeralClipboard` SHA-256-guarded auto-clear TTL (45s) + immediate wipe on commit/abort/shutdown |
+| **Lingering Clipboard Secret / PII** | Assisted-mode password or opt-out PII left in OS clipboard | `EphemeralClipboard` SHA-256-guarded auto-clear TTL (45s) + immediate wipe on finish/update/shutdown |
+| **Name+Phone Spam & SIM-Swap Targeting** | People-search brokers & breached telecom/retail sites leak name + phone | `IdentityShieldService` correlates exposures, prioritizes SIM-lock/DNC/Tier-1 opt-outs & 90-day rechecks |
 
 ---
 

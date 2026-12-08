@@ -7,7 +7,13 @@ from contextlib import nullcontext
 from typing import ContextManager, Iterator, Optional
 from urllib.parse import urlparse
 
-from ..models import BlindCredentialView, VaultEntry
+from ..models import (
+    BlindCredentialView,
+    BlindIdentityProfile,
+    IdentityProfile,
+    IdentityState,
+    VaultEntry,
+)
 
 
 class VaultError(Exception):
@@ -120,6 +126,35 @@ class VaultBackend(ABC):
     @abstractmethod
     def get_audit_key(self) -> bytes:
         """Return 32-byte key used for blind HMAC reuse fingerprinting."""
+
+    def get_identity_state(self) -> "IdentityState":
+        """TRUSTED ZONE ONLY: return the persisted IdentityState (defaults to empty)."""
+        from ..models import IdentityState
+
+        return IdentityState()
+
+    def save_identity_state(self, state: "IdentityState") -> None:
+        """Persist updated IdentityState inside the encrypted vault."""
+        del state
+        raise NotImplementedError("Backend does not support encrypted identity protection storage.")
+
+    def get_trusted_identity_profile(self) -> Optional["IdentityProfile"]:
+        """TRUSTED ZONE ONLY: return encrypted IdentityProfile with raw PII."""
+        return self.get_identity_state().profile
+
+    def get_blind_identity_profile(self) -> "BlindIdentityProfile":
+        """Return safe masked identity profile projection (zero raw PII)."""
+        from ..models import BlindIdentityProfile
+
+        prof = self.get_trusted_identity_profile()
+        return prof.to_blind_view() if prof is not None else BlindIdentityProfile()
+
+    def set_identity_profile(self, profile: "IdentityProfile") -> "BlindIdentityProfile":
+        """Encrypt and save IdentityProfile, returning only its masked blind view."""
+        state = self.get_identity_state()
+        state.profile = profile
+        self.save_identity_state(state)
+        return profile.to_blind_view()
 
     @abstractmethod
     def lock(self) -> None:

@@ -30,8 +30,20 @@ from .clipboard import (
 )
 from .daemon import SentinelDaemon
 from .detectors.hygiene import PasswordHygieneAuditor
+from .identity import (
+    DEFENSE_PORTALS,
+    IdentityShieldService,
+    assert_broker_url_allowed,
+    get_broker_entry,
+)
 from .llm.deterministic import DeterministicRuleProvider
-from .models import PasswordPolicy, compute_vault_health_score, utc_now_iso
+from .models import (
+    BrokerOptOutStatus,
+    PasswordPolicy,
+    PiiFieldType,
+    compute_vault_health_score,
+    utc_now_iso,
+)
 from .orchestrator import RemediationOrchestrator, SeverityLevel, score_credential_risk
 from .redaction import SecretLeakDetectedError
 
@@ -43,12 +55,16 @@ MAX_REGENERATIONS_PER_SESSION = 4
 MCP_SERVER_INSTRUCTIONS = """Vault Sentinel Zero-Knowledge MCP Server.
 
 Security Boundary:
-- You NEVER see plaintext passwords, unmasked usernames, OTP codes, or master passphrases.
-- You receive only opaque credential handles (`cred_...`), masked usernames, pinned domains,
-  risk triage scores, and scrubbed page descriptors (`browser_inspect` never reads input `.value`).
+- You NEVER see plaintext passwords, unmasked usernames, OTP codes, master passphrases, or raw
+  personal identity PII (full name, phone numbers, email addresses, street address).
+- You receive only opaque credential handles (`cred_...`), masked labels (`J*** D***`, `***-***-4567`,
+  `a***@example.com`), pinned domains, risk triage scores, and scrubbed page descriptors.
 - All outputs pass through `RedactionFirewall` before leaving the local trusted process.
+- NEVER ask the user to type raw passwords, OTP codes, full phone numbers, or home addresses into chat.
+  To configure or update their encrypted Identity Profile, direct them to run `vault-sentinel identity setup`
+  in their local terminal (or use the loopback dashboard).
 
-Recommended Workflow:
+Recommended Credential Rotation Workflow:
 1. Triage: Call `vault_scan` (optional) and `vault_plan` or `vault_list` to find at-risk handles.
 2. Start rotation: Call `rotation_start(handle=...)` to stage a CSPRNG `pending_password` inside
    the encrypted vault and open the pinned login page in Playwright.
@@ -81,7 +97,21 @@ Recommended Workflow:
      session stays open — confirm with the user that the site showed password change success,
      then re-call `rotation_finish(session_id, success=true, verify_relogin=false)`.
    - If blocked or canceled, call `rotation_finish(session_id, success=false, summary=...)` to
-     abort cleanly, clear the clipboard, and close the browser while keeping the old password intact."""
+     abort cleanly, clear the clipboard, and close the browser while keeping the old password intact.
+
+Recommended Identity Shield & Anti-Spam-Call Workflow:
+1. Diagnose: If the user reports spam calls/smishing (e.g., callers knowing their name & phone),
+   call `identity_log_spam`, `identity_scan`, and `identity_plan`.
+2. Protect immediately: Guide the user through top priorities (Carrier SIM-swap/port-out lock,
+   Carrier spam call filtering, FTC National Do Not Call Registry, breached telecom/retail account
+   rotations, and credit freezes) using `identity_defense_update(open_portal=true)` to open official
+   portals and track completed defenses.
+3. Remove data-broker listings blindly: Call `identity_optout_start(broker_id=...)` to open the
+   verified official opt-out URL in the user's system browser and copy a selected PII field locally
+   to their auto-clearing clipboard. Use `identity_optout_copy(broker_id=..., field=...)` to copy
+   additional fields (`full_name`, `phone_number`, `email_address`, `street_address`, `ccpa_letter`,
+   `gdpr_letter`) locally without ever exposing PII to you, then record completion via
+   `identity_optout_update(broker_id=..., status="removed"|"verification_pending"|"not_listed")`."""
 
 
 def _tool_spec(
@@ -430,6 +460,209 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         read_only=False,
         open_world=True,
     ),
+    _tool_spec(
+        "identity_status",
+        "Return blind Identity Shield status: masked identity profile, 0-100 Identity Protection Score, open exposures, spam call log summary, defense checklist, and data-broker opt-out tracker (zero raw PII).",
+        {},
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "identity_scan",
+        "Run a zero-knowledge Identity Exposure Scan correlating compromised high-PII vault accounts, PII reuse blast radius, configured local dark-web/breach alert emails, and 90-day data-broker recheck timers.",
+        {},
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "identity_plan",
+        "Generate a prioritized Identity Protection & Anti-Spam-Call Action Plan (carrier SIM-swap lock, spam filters, FTC Do Not Call, breached high-PII account rotations, Tier-1 people-search opt-outs, credit freezes, and aliasing).",
+        {
+            "max_actions": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 40,
+                "description": "Maximum number of prioritized actions to return (defaults to 20).",
+            },
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool_spec(
+        "identity_log_spam",
+        "Log a blind spam call, smishing text, or phishing contact (which PII classes the caller knew, impersonated org, optional caller last-4 digits) to immediately escalate relevant anti-spam defenses and people-search opt-outs.",
+        {
+            "channel": {
+                "type": "string",
+                "enum": ["phone_call", "sms_smishing", "voicemail", "email_phishing"],
+                "description": "Contact channel (defaults to 'phone_call').",
+            },
+            "caller_known_pii": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "full_name",
+                        "phone_number",
+                        "email_address",
+                        "home_address",
+                        "date_of_birth",
+                        "ssn",
+                        "financial",
+                    ],
+                },
+                "description": "PII categories the spammer/caller appeared to know (defaults to ['full_name', 'phone_number']).",
+            },
+            "impersonated_org": {
+                "type": "string",
+                "description": "Optional non-PII organization or scam category impersonated (e.g. 'bank', 'carrier', 'delivery').",
+            },
+            "caller_last4": {
+                "type": "string",
+                "description": "Optional last 4 digits of spoofed caller ID only (never full personal numbers).",
+            },
+            "notes": {
+                "type": "string",
+                "description": "Optional short non-PII note about the incident.",
+            },
+        },
+        read_only=False,
+    ),
+    _tool_spec(
+        "identity_parse_alert",
+        "Parse a pasted dark-web monitoring alert, data-broker notice, or identity breach notification locally; detects exposed PII categories, strips ALL raw PII, and records an anonymized IdentityExposure.",
+        {
+            "alert_text": {
+                "type": "string",
+                "description": "Raw alert text or email body to analyze locally and strip of PII.",
+            },
+            "subject": {
+                "type": "string",
+                "description": "Optional subject line of the alert.",
+            },
+        },
+        required=["alert_text"],
+        read_only=False,
+    ),
+    _tool_spec(
+        "identity_optout_start",
+        "Start a zero-knowledge assisted data-broker opt-out: validates the official pinned broker removal URL, opens it in the user's real system browser, optionally copies one encrypted PII field locally to the auto-clearing clipboard, and tracks opt-out status.",
+        {
+            "broker_id": {
+                "type": "string",
+                "description": "Catalog broker ID (e.g. 'whitepages', 'truepeoplesearch', 'fastpeoplesearch', 'usphonebook', 'spokeo', 'beenverified', 'intelius', 'radaris', 'peoplefinders', 'nuwber', 'cyberbackgroundchecks', 'mylife', 'lexisnexis', 'acxiom').",
+            },
+            "copy_field": {
+                "type": "string",
+                "enum": [
+                    "none",
+                    "full_name",
+                    "phone_number",
+                    "email_address",
+                    "street_address",
+                    "city_state_zip",
+                    "ccpa_letter",
+                    "gdpr_letter",
+                ],
+                "description": "Optional encrypted PII field or legal deletion letter to copy locally to the auto-clearing clipboard (defaults to 'full_name' if profile is configured, else 'none').",
+            },
+            "clipboard_ttl_seconds": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 300,
+                "description": "Seconds before the local clipboard auto-clears (defaults to 45).",
+            },
+            "open_browser": {
+                "type": "boolean",
+                "description": "Open the verified official broker opt-out URL in the user's default system browser (defaults to true).",
+            },
+        },
+        required=["broker_id"],
+        read_only=False,
+        open_world=True,
+    ),
+    _tool_spec(
+        "identity_optout_copy",
+        "Copy an encrypted identity profile field or locally rendered CCPA/GDPR deletion letter directly to the user's local auto-clearing OS clipboard (zero PII returned to the LLM).",
+        {
+            "field": {
+                "type": "string",
+                "enum": [
+                    "full_name",
+                    "phone_number",
+                    "email_address",
+                    "street_address",
+                    "city_state_zip",
+                    "ccpa_letter",
+                    "gdpr_letter",
+                ],
+                "description": "Which encrypted identity field or legal deletion letter to copy locally.",
+            },
+            "broker_id": {
+                "type": "string",
+                "description": "Required when field is 'ccpa_letter' or 'gdpr_letter'; optional context otherwise.",
+            },
+            "clipboard_ttl_seconds": {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 300,
+                "description": "Seconds before local clipboard auto-clears (defaults to 45).",
+            },
+        },
+        required=["field"],
+        read_only=False,
+    ),
+    _tool_spec(
+        "identity_optout_update",
+        "Update a data broker's opt-out status, schedule a 90-day re-scrape recheck when marked removed, clear the local clipboard, and return the updated Identity Protection Score.",
+        {
+            "broker_id": {"type": "string", "description": "Catalog broker ID."},
+            "status": {
+                "type": "string",
+                "enum": [
+                    "unverified",
+                    "listed",
+                    "opt_out_in_progress",
+                    "verification_pending",
+                    "removed",
+                    "recheck_due",
+                    "not_listed",
+                ],
+                "description": "Updated broker opt-out status.",
+            },
+            "notes": {"type": "string", "description": "Optional short non-PII note (e.g. confirmation date)."},
+        },
+        required=["broker_id", "status"],
+        read_only=False,
+    ),
+    _tool_spec(
+        "identity_defense_update",
+        "Update Spam-Call & Identity Hardening checklist flags (SIM-swap lock, carrier spam filter, National DNC, Equifax/Experian/TransUnion credit freezes, phone/email aliasing) and optionally open an official defense portal in the system browser.",
+        {
+            "national_dnc_registered": {"type": "boolean"},
+            "carrier_spam_filter_enabled": {"type": "boolean"},
+            "carrier_sim_lock_enabled": {"type": "boolean"},
+            "credit_freeze_equifax": {"type": "boolean"},
+            "credit_freeze_experian": {"type": "boolean"},
+            "credit_freeze_transunion": {"type": "boolean"},
+            "phone_aliasing_enabled": {"type": "boolean"},
+            "email_aliasing_enabled": {"type": "boolean"},
+            "open_portal": {
+                "type": "string",
+                "enum": [
+                    "national_dnc_registered",
+                    "carrier_spam_filter_enabled",
+                    "carrier_sim_lock_enabled",
+                    "credit_freeze_equifax",
+                    "credit_freeze_experian",
+                    "credit_freeze_transunion",
+                ],
+                "description": "Optional official defense portal key to open in the user's system browser.",
+            },
+        },
+        read_only=False,
+        open_world=True,
+    ),
 ]
 
 
@@ -468,6 +701,7 @@ class VaultSentinelMCPServer:
         self.default_hibp_enabled = default_hibp_enabled
         self.alerts_dir = pathlib.Path(alerts_dir) if alerts_dir else None
         self.hygiene = hygiene or PasswordHygieneAuditor()
+        self.identity = IdentityShieldService(broker)
         self.clipboard = clipboard or EphemeralClipboard()
         self._system_browser_opener: Callable[[str], Any] = system_browser_opener or webbrowser.open_new_tab
         self._sessions: dict[str, ActiveRotationSession] = {}
@@ -1044,6 +1278,212 @@ class VaultSentinelMCPServer:
             finally:
                 if should_close:
                     await self._close_session(session.session_id, abort_reason=None)
+
+        if name == "identity_status":
+            return self.identity.get_blind_status()
+
+        if name == "identity_scan":
+            report = await asyncio.to_thread(
+                lambda: self.identity.scan_identity(alerts_dir=self.alerts_dir)
+            )
+            return report.model_dump()
+
+        if name == "identity_plan":
+            max_actions = max(1, min(int(args.get("max_actions", 20)), 40))
+            plan = self.identity.build_protection_plan(max_actions=max_actions)
+            return plan.model_dump()
+
+        if name == "identity_log_spam":
+            ch_raw = str(args.get("channel") or "phone_call").lower()
+            if ch_raw not in ("phone_call", "sms_smishing", "voicemail", "email_phishing"):
+                raise ValueError(f"Unsupported spam channel '{ch_raw}'.")
+            channel: Literal["phone_call", "sms_smishing", "voicemail", "email_phishing"] = ch_raw  # type: ignore[assignment]
+            raw_known = args.get("caller_known_pii")
+            known_fields: Optional[list[PiiFieldType]] = None
+            if isinstance(raw_known, list) and raw_known:
+                valid_pii = {
+                    "full_name",
+                    "phone_number",
+                    "email_address",
+                    "home_address",
+                    "date_of_birth",
+                    "ssn",
+                    "financial",
+                    "credentials",
+                }
+                known_fields = [f for f in (str(x) for x in raw_known) if f in valid_pii]  # type: ignore[misc]
+            return self.identity.log_spam_incident(
+                channel=channel,
+                caller_known_pii=known_fields,
+                impersonated_org=str(args.get("impersonated_org") or ""),
+                caller_last4=str(args.get("caller_last4") or ""),
+                notes=str(args.get("notes") or ""),
+            )
+
+        if name == "identity_parse_alert":
+            alert_text = str(args["alert_text"])
+            subject = str(args.get("subject") or "")
+            return self.identity.parse_and_record_alert(alert_text, subject=subject)
+
+        if name == "identity_optout_start":
+            broker_entry = get_broker_entry(str(args["broker_id"]))
+            assert_broker_url_allowed(broker_entry, broker_entry.opt_out_url)
+            ttl_req = int(args.get("clipboard_ttl_seconds", DEFAULT_CLIPBOARD_TTL_SECONDS))
+            open_browser = bool(args.get("open_browser", True))
+
+            profile_view = self.broker.get_blind_identity_profile()
+            copy_field_raw = args.get("copy_field")
+            if copy_field_raw is None:
+                copy_field = "full_name" if profile_view.configured and profile_view.full_name_masked else "none"
+            else:
+                copy_field = str(copy_field_raw)
+
+            clipboard_loaded = False
+            effective_ttl = ttl_req
+            clipboard_warning: Optional[str] = None
+            copied_label = ""
+            if copy_field != "none":
+                try:
+                    secret_val, copied_label = self.identity.resolve_profile_field_for_clipboard(
+                        copy_field,  # type: ignore[arg-type]
+                        broker_id=broker_entry.broker_id,
+                    )
+                    effective_ttl = self.clipboard.copy_ephemeral(secret_val, ttl_seconds=ttl_req)
+                    clipboard_loaded = True
+                except (ValueError, ClipboardError) as exc:
+                    clipboard_warning = str(exc)
+
+            browser_opened = False
+            if open_browser:
+                try:
+                    browser_opened = bool(self._system_browser_opener(broker_entry.opt_out_url))
+                except Exception:
+                    browser_opened = False
+
+            updated = self.identity.update_broker_status(
+                broker_entry.broker_id,
+                "opt_out_in_progress",
+            )
+            self.broker.audit_log.log_event(
+                "identity.optout_started",
+                details={
+                    "broker_id": broker_entry.broker_id,
+                    "opened_browser": browser_opened,
+                    "copy_field": copy_field,
+                    "clipboard_loaded": clipboard_loaded,
+                },
+            )
+            out: dict[str, Any] = {
+                "broker_id": broker_entry.broker_id,
+                "broker_name": broker_entry.name,
+                "opt_out_url": broker_entry.opt_out_url,
+                "verification_method": broker_entry.verification_method,
+                "estimated_days": broker_entry.estimated_days,
+                "browser_opened": browser_opened,
+                "clipboard_loaded": clipboard_loaded,
+                "copied_field": copy_field if clipboard_loaded else None,
+                "copied_label": copied_label if clipboard_loaded else None,
+                "clipboard_ttl_seconds": effective_ttl if clipboard_loaded else 0,
+                "broker_status": updated["broker"]["status"],
+                "identity_score": updated["identity_score"],
+                "next_steps": (
+                    f"Complete the opt-out form on {broker_entry.name} in your system browser "
+                    "(solve any CAPTCHA or email/phone verification directly in the browser). "
+                    "Use identity_optout_copy to load phone_number, email_address, street_address, "
+                    "or a CCPA/GDPR deletion letter onto your local auto-clearing clipboard, then "
+                    "call identity_optout_update when done."
+                ),
+            }
+            if clipboard_warning:
+                out["clipboard_warning"] = clipboard_warning
+            return out
+
+        if name == "identity_optout_copy":
+            field_raw = str(args["field"])
+            broker_id_opt = str(args["broker_id"]) if args.get("broker_id") else None
+            ttl_req = int(args.get("clipboard_ttl_seconds", DEFAULT_CLIPBOARD_TTL_SECONDS))
+            secret_val, copied_label = self.identity.resolve_profile_field_for_clipboard(
+                field_raw,  # type: ignore[arg-type]
+                broker_id=broker_id_opt,
+            )
+            clipboard_loaded = False
+            effective_ttl = ttl_req
+            clipboard_warning = None
+            try:
+                effective_ttl = self.clipboard.copy_ephemeral(secret_val, ttl_seconds=ttl_req)
+                clipboard_loaded = True
+            except ClipboardError as exc:
+                clipboard_warning = str(exc)
+
+            self.broker.audit_log.log_event(
+                "identity.optout_clipboard_copied",
+                details={
+                    "field": field_raw,
+                    "broker_id": broker_id_opt,
+                    "clipboard_loaded": clipboard_loaded,
+                    "clipboard_ttl_seconds": effective_ttl if clipboard_loaded else 0,
+                },
+            )
+            res_copy: dict[str, Any] = {
+                "field": field_raw,
+                "copied_label": copied_label,
+                "broker_id": broker_id_opt,
+                "clipboard_loaded": clipboard_loaded,
+                "clipboard_ttl_seconds": effective_ttl if clipboard_loaded else 0,
+            }
+            if clipboard_warning:
+                res_copy["clipboard_warning"] = clipboard_warning
+            return res_copy
+
+        if name == "identity_optout_update":
+            self.clipboard.clear_if_matching()
+            broker_id = str(args["broker_id"])
+            status_raw = str(args["status"])
+            valid_statuses = {
+                "unverified",
+                "listed",
+                "opt_out_in_progress",
+                "verification_pending",
+                "removed",
+                "recheck_due",
+                "not_listed",
+            }
+            if status_raw not in valid_statuses:
+                raise ValueError(f"Unsupported broker opt-out status '{status_raw}'.")
+            status_typed: BrokerOptOutStatus = status_raw  # type: ignore[assignment]
+            return self.identity.update_broker_status(
+                broker_id,
+                status_typed,
+                notes=str(args.get("notes") or ""),
+            )
+
+        if name == "identity_defense_update":
+            updates: dict[str, bool] = {}
+            for key in DEFENSE_PORTALS:
+                if key in args and args[key] is not None:
+                    updates[key] = bool(args[key])
+            res_def: dict[str, Any] = (
+                self.identity.update_defenses(updates)
+                if updates
+                else {
+                    "defenses": self.identity.get_blind_status()["defenses"],
+                    "identity_score": self.identity.get_blind_status()["identity_score"],
+                }
+            )
+            open_portal_key = str(args.get("open_portal") or "").strip()
+            if open_portal_key:
+                portal = DEFENSE_PORTALS.get(open_portal_key)
+                if portal is None or not portal.portal_url:
+                    raise ValueError(f"No browser portal available for '{open_portal_key}'.")
+                opened = False
+                try:
+                    opened = bool(self._system_browser_opener(portal.portal_url))
+                except Exception:
+                    opened = False
+                res_def["opened_portal"] = portal.portal_url
+                res_def["browser_opened"] = opened
+                res_def["guidance"] = portal.guidance
+            return res_def
 
         raise KeyError(f"Unknown MCP tool: {name}")
 
