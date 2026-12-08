@@ -177,7 +177,9 @@ class BlindPlaywrightE2ETests(unittest.IsolatedAsyncioTestCase):
 
         async def hitl_handler(prompt: HitlPrompt) -> str:
             hitl_prompts.append(prompt)
-            return "otp:654321"
+            if prompt.reason == "mfa_required":
+                return "otp:654321"
+            return "approved"
 
         with MockTargetServer(username=username, initial_password=old_pass) as srv, tempfile.TemporaryDirectory() as tmp:
             vpath = pathlib.Path(tmp) / "mfa.vault"
@@ -199,8 +201,8 @@ class BlindPlaywrightE2ETests(unittest.IsolatedAsyncioTestCase):
 
             result = await agent.rotate_credential(view.handle, max_steps=20, verify_relogin=True)
             self.assertEqual(result.status, "rotated", msg=result.message)
-            self.assertEqual(len(hitl_prompts), 1)
-            self.assertEqual(hitl_prompts[0].reason, "mfa_required")
+            self.assertFalse(result.verified_relogin)
+            self.assertEqual([p.reason for p in hitl_prompts], ["mfa_required", "manual_confirmation"])
 
             transcript_blob = json.dumps(spy_llm.transcripts)
             _assert_zero_secret_leakage(
