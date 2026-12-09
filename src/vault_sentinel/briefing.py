@@ -209,11 +209,23 @@ def run_environment_doctor(
     # 3. Audit log chain integrity
     apath = pathlib.Path(audit_log_path).expanduser()
     if apath.exists():
-        valid, errs = TamperEvidentAuditLog(apath).verify_chain()
-        if valid:
+        diag = TamperEvidentAuditLog(apath).diagnose_chain()
+        if diag["valid"]:
             _add("audit_chain", "ok", f"SHA-256 hash chain verified ({apath})")
+        elif diag["concurrent_fork_only"]:
+            _add(
+                "audit_chain",
+                "fail",
+                f"Audit chain forked by concurrent writers ({diag['link_mismatches']} link mismatch(es), 0 tampered records)",
+                "Run 'vault-sentinel verify-audit --repair' to archive a backup and re-chain cleanly.",
+            )
         else:
-            _add("audit_chain", "fail", f"Audit chain integrity failed ({len(errs)} error(s))", "Inspect audit.jsonl for tampering.")
+            _add(
+                "audit_chain",
+                "fail",
+                f"Audit chain integrity failed ({diag['tampered_records']} tampered record(s), {len(diag['errors'])} total error(s))",
+                "Run 'vault-sentinel verify-audit' to inspect audit.jsonl for tampering.",
+            )
     else:
         _add("audit_chain", "ok", f"Audit log not yet created ({apath})")
 

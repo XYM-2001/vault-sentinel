@@ -79,7 +79,7 @@ flowchart TB
 | **Memory Scrubbing** | `zero_bytearray()` overwrites derived key buffers in place on `lock()` and `rekey` | Minimizes key residence window in process memory. |
 | **Password Generation** | `secrets.choice` + `secrets.SystemRandom().shuffle` across mixed character classes (default 24 chars, optional HIBP check) | Cryptographically unpredictable candidates free of known breaches and vault history. |
 | **Blind Reuse Detection** | `HMAC-SHA256(audit_key, password)` with a random 32-byte `audit_key` sealed inside the vault | Detects cross-site reuse without storing unsalted hashes or exposing plaintext. |
-| **Audit Chain Integrity** | Append-only JSONL with canonical JSON `SHA-256` chaining (`seq`, `prev_hash`, `entry_hash`) | Detects tampering, deletion, or reordering via `vault-sentinel verify-audit` and `/api/audit`. |
+| **Audit Chain Integrity** | Append-only JSONL with canonical JSON `SHA-256` chaining (`seq`, `prev_hash`, `entry_hash`), cross-process OS file lock (`flock`/`msvcrt`), and live tail sync | Prevents multi-process chain forks (MCP + CLI + dashboard) and detects tampering, deletion, or reordering via `vault-sentinel verify-audit` and `/api/audit`. |
 
 ---
 

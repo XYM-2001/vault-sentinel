@@ -47,7 +47,8 @@ class CryptoAndVaultTests(unittest.TestCase):
             decrypt_envelope(env, key, b"wrong-aad")
 
         tampered = dict(env)
-        tampered["ciphertext"] = "A" + env["ciphertext"][1:]
+        flipped_first = "B" if env["ciphertext"].startswith("A") else "A"
+        tampered["ciphertext"] = flipped_first + env["ciphertext"][1:]
         with self.assertRaises(VaultAuthError):
             decrypt_envelope(tampered, key, aad)
 

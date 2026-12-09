@@ -326,7 +326,7 @@ sequenceDiagram
 | `vault-sentinel systemd-unit` | Print a `systemd --user` service unit template for `daemon`. |
 | `vault-sentinel install-cli` | Install a global `vault-sentinel` launcher shim so you never need to activate `.venv`. |
 | `vault-sentinel uninstall-cli` | Remove the managed global `vault-sentinel` launcher shim. |
-| `vault-sentinel verify-audit` | Recompute and verify the `SHA-256` hash chain of `audit.jsonl`. |
+| `vault-sentinel verify-audit` | Recompute and verify the `SHA-256` hash chain of `audit.jsonl` (`--repair` archives a backup & re-chains concurrent-writer forks while refusing tampered records). |
 
 ---
 

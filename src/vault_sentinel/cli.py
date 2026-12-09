@@ -1543,16 +1543,42 @@ def systemd_unit(
 
 @main.command("verify-audit")
 @click.option("--audit-log", default=_default_audit, show_default=True)
+@click.option(
+    "--repair",
+    is_flag=True,
+    help="Archive a forensic backup and re-chain if ONLY concurrent-writer seq/prev_hash forks occurred (refuses tampered records).",
+)
 @_handle_cli_errors
-def verify_audit(audit_log: str) -> None:
-    """Verify the SHA-256 hash chain of the audit log."""
+def verify_audit(audit_log: str, repair: bool) -> None:
+    """Verify the SHA-256 hash chain of the audit log (and optionally repair concurrent-writer forks)."""
     log = TamperEvidentAuditLog(audit_log)
-    valid, errors = log.verify_chain()
-    if valid:
-        click.secho(f"Audit log verified OK: {audit_log}", fg="green")
+    if repair:
+        res = log.repair_concurrent_chain()
+        if not res["repaired"]:
+            click.secho(f"Audit log already verified OK ({res['total_records']} record(s)): {audit_log}", fg="green")
+            return
+        click.secho(
+            f"Repaired concurrent-writer fork cleanly ({res['records_rechained']} record(s) re-chained, "
+            f"chain valid={res['valid_after']}).",
+            fg="green",
+        )
+        click.echo(f"Forensic backup saved to: {res['backup_path']}")
         return
-    for err in errors:
+
+    diag = log.diagnose_chain()
+    if diag["valid"]:
+        click.secho(f"Audit log verified OK ({diag['total_records']} record(s)): {audit_log}", fg="green")
+        return
+    for err in diag["errors"]:
         click.echo(f"ERROR: {err}", err=True)
+    if diag["concurrent_fork_only"]:
+        click.secho(
+            f"\nAll {diag['total_records']} individual record hashes are intact (0 tampered records). "
+            "This was caused by concurrent writers (e.g., MCP server + CLI) before multi-process locking.\n"
+            "Fix safely with: vault-sentinel verify-audit --repair",
+            fg="yellow",
+            err=True,
+        )
     raise SystemExit(1)
 
 
